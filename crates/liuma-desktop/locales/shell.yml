@@ -88,6 +88,10 @@ shell:
     zh-CN: "切换失败:%{msg}"
     en: "Switch failed: %{msg}"
 
+  route_channel_failed:
+    zh-CN: "模型切换:通道失败"
+    en: "Model switch: channel failure"
+
   permission_channel_failed:
     zh-CN: "权限切换:通道失败"
     en: "Permission switch: channel failure"
