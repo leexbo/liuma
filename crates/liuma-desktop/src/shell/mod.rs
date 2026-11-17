@@ -109,14 +109,6 @@ pub(crate) struct SelectionRefreshDriver;
 pub(crate) static SELECTION_DRIVEN_REFRESHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-impl IntoElement for SelectionRefreshDriver {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SelectionRefreshDriver {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -209,14 +201,6 @@ impl gpui_kit::Global for ClickGestureOrigins {}
 
 /// 单击判定的位移阈值(逻辑像素;对齐系统 click/drag 分界)
 const CLICK_MAX_TRAVEL: f64 = 5.0;
-
-impl IntoElement for SelectionCollapseGuard {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
 
 impl Element for SelectionCollapseGuard {
     type RequestLayoutState = ();
@@ -321,14 +305,6 @@ impl SelectionDomainSink {
             id: id.into(),
             order,
         }
-    }
-}
-
-impl IntoElement for SelectionDomainSink {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

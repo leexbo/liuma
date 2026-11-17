@@ -240,7 +240,7 @@ fn main() {
             // on_double_click,两通道并存 = 双击进全屏立刻弹回(各执行一次;
             // 源码注释明言),且原生区还会吃掉标题栏单击做双击判定
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1440.), px(900.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1440.), px(900.)), cx)),
                 window_min_size: Some(size(px(960.), px(640.))),
                 ..gpui_kit::component::TitleBar::window_options()
             };
