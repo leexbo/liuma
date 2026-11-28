@@ -555,7 +555,7 @@ fn arc_span(
     stroke: f32,
     start_rad: f64,
     sweep_rad: f64,
-) -> Result<gpui_kit::Path<Pixels>, anyhow::Error> {
+) -> Result<gpui_kit::Path, anyhow::Error> {
     let mut builder = gpui_kit::PathBuilder::stroke(px(stroke));
     let segments = ((sweep_rad.abs() / std::f64::consts::TAU * 64.0).ceil() as usize).clamp(2, 64);
     let pts: Vec<gpui_kit::Point<Pixels>> = (0..=segments)

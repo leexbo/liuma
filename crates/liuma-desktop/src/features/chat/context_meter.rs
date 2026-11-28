@@ -43,7 +43,7 @@ fn arc(
     radius: f32,
     stroke: f32,
     fraction: f64,
-) -> Result<gpui_kit::Path<Pixels>, anyhow::Error> {
+) -> Result<gpui_kit::Path, anyhow::Error> {
     let mut builder = gpui_kit::PathBuilder::stroke(px(stroke));
     let segments = ((fraction * 64.0).ceil() as usize).clamp(2, 64);
     let pts: Vec<gpui_kit::Point<Pixels>> = (0..=segments)
