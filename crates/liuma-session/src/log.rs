@@ -566,8 +566,8 @@ impl EventLog {
                     let from = if ri == start_rec { skip_members } else { 0 };
                     // time 先推进到起始成员(time0 + Σdt[..from])
                     let mut time = row.time0;
-                    for g in 0..from {
-                        time += row.dt[g];
+                    for d in &row.dt[..from] {
+                        time += *d;
                     }
                     for k in from..row.texts.len() {
                         if k > from {
