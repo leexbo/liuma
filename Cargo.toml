@@ -27,7 +27,7 @@ members = [
 [workspace.package]
 version = "0.5.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100.1"
 
 # 棘轮:生产代码禁 unwrap/expect(测试经 clippy.toml 放行);
 # 例外 = AGENTS.md §1 ①,逐点 #[allow] + 前提说明登记。
@@ -49,12 +49,12 @@ wit-parser = "0.262.0"
 tokio = { version = "1", features = ["full"] }
 wasmtime = { version = "50", features = ["async"] }
 wasmtime-wasi = "50"
-turso = { version = "0.8.1", features = ["fts"] }
+turso = { version = "=0.9.0-pre.7", features = ["fts"] }
 # /export ZIP 打包(stored 条目 + deflate)
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # 用户主题目录监听(kits/theme:init_user_themes;与 gpui-component 的
 # notify 依赖保持同大版,锁单一实例 = 单一 watcher 栈)
-notify = "8"
+notify = "9"
 # notify 回调线程 → 主循环 async 通道(与 gpui 运行时同源)
 smol = "2"
 futures = "0.3"
@@ -98,7 +98,7 @@ uuid = { version = "1", features = ["v4", "v7"] }
 # features = ["gpui-fast"](官方 #3375)把核心切到 gpui-fast 族(retained-mode
 # 布局引擎),门面与宏不变;缺该 feature 会静默回退 gpui-pre 后端——守卫见
 # AGENTS.md §1 [Deps]。
-gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
+gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
 # 终端仿真(VT 状态机/网格/scrollback;桌面右侧终端面板)。0.x 无 semver
 # 承诺,按 merman 先例锁死;vte 解析器由其重导出,不直依赖
 alacritty_terminal = "=0.26.0"
@@ -147,7 +147,6 @@ gpui-fast = { opt-level = 3 }
 gpui-fast-macros = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
 resvg = { opt-level = 3 }
 smol = { opt-level = 3 }
 ropey = { opt-level = 3 }

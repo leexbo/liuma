@@ -2,4 +2,4 @@
 # `cargo fmt --all --check` 结果两侧一致)。升版 = 本文件改一行 + 全量
 # `just verify` 收口存量重排。
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
