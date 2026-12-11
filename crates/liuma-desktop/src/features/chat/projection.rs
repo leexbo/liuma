@@ -512,616 +512,675 @@ impl ChatState {
         self.asks.get_mut(&format!("call:{call}"))
     }
 
-    /// 应用单个客方事件
+    /// 应用单个客方事件:按事件类型分派到各 `on_*` 方法(语义见各方法
+    /// 文档;不读事件载荷的臂不带事件参数),未识别类型忽略。
+    /// 新增事件 = 加一条臂和一个方法
     pub fn apply(&mut self, ev: &SessionEvent) {
         match ev.ty.as_str() {
-            // 新回合清空任务列表(turn/start 置空,
-            // turn/end 保留完成的清单可见)
-            "turn/start" => {
-                self.running = true;
-                self.todos.clear();
-                self.turn_started_ms = Some(ev.time);
-                // 认领标记(乐观回收状态机):认领先于 turn/start,空闲
-                // 发送的下一个 turn/start 必是其认领——hook 拒绝路径
-                // (turn/start→turn/end 无 user/message)据此回收 pending
-                if !self.pending_user.is_empty() {
-                    self.pending_user_claimed = true;
+            "turn/start" => self.on_turn_start(ev),
+            "turn/end" => self.on_turn_end(ev),
+            "user/message" => self.on_user_message(ev),
+            "ask/requested" => self.on_ask_requested(ev),
+            "ask/timed-out" => self.on_ask_timed_out(ev),
+            "ask/answered" => self.on_ask_answered(ev),
+            "ask/cancelled" => self.on_ask_cancelled(ev),
+            // 队列簿记(durable inbox):入队/编辑/转移的 inserted
+            // 是重放素材,不是对话内容——排队条目经 session/queue 帧
+            // 呈现,认领后由 user/message 渲染(避免重启后双渲染)
+            "agent/inbox/spliced" => {}
+            "assistant/chunk" => self.on_assistant_chunk(ev),
+            "assistant/reasoning" => self.on_assistant_reasoning(ev),
+            "assistant/stream-reset" => self.on_stream_reset(ev),
+            "llm/retry" => self.on_llm_retry(ev),
+            "llm/retry-started" => self.on_llm_retry_started(),
+            "assistant/message" => self.on_assistant_message(ev),
+            "tool/call" => self.on_tool_call(ev),
+            "tool/result" => self.on_tool_result(ev),
+            "plan/submitted" => self.on_plan_submitted(ev),
+            "compaction/summary" => self.on_compaction_summary(ev),
+            "compaction/progress" => self.on_compaction_progress(ev),
+            "compaction/error" => self.on_compaction_error(ev),
+            "plan/approved" | "plan/declined" | "plan/cancelled" => self.on_plan_resolved(ev),
+            "todo/write" => self.on_todo_write(ev),
+            "plan/mode" => self.on_plan_mode(ev),
+            _ => {}
+        }
+    }
+    /// turn/start:新回合——置运行态、清空任务清单、记回合起点;空闲期发送的
+    /// turn/start 视为对乐观气泡的认领;上一个压缩的收尾态不跨轮滞留
+    fn on_turn_start(&mut self, ev: &SessionEvent) {
+        self.running = true;
+        self.todos.clear();
+        self.turn_started_ms = Some(ev.time);
+        // 认领标记(乐观回收状态机):认领先于 turn/start,空闲
+        // 发送的下一个 turn/start 必是其认领——hook 拒绝路径
+        // (turn/start→turn/end 无 user/message)据此回收 pending
+        if !self.pending_user.is_empty() {
+            self.pending_user_claimed = true;
+        }
+        // 新回合清掉上一个压缩的收尾态(失败行/完成闪不跨轮滞留)
+        if self.compact_progress.as_ref().is_some_and(|p| p.terminal()) {
+            self.compact_progress = None;
+        }
+        self.compact_settled = None;
+    }
+
+    /// turn/end:回收被拒的乐观气泡,排队中的压缩任务晋升进行态;中断 / 错误
+    /// 收口(熄灭流式位、翻转等待中的重试行与未落定的调用),落错误通告行或
+    /// 轮尾行(运行时长 + 交付并集)
+    fn on_turn_end(&mut self, ev: &SessionEvent) {
+        self.running = false;
+        // 乐观回收:hook 拒绝的 turn(user/message 未到)不残留
+        // 永久 pending 气泡;正常路径 user/message 已先到清空,
+        // 此处仅复位认领标记。驱动认领 steer(宿主通知)优先于
+        // pending,空闲期通知 turn 会夹在发送与认领之间——条目
+        // 仍在队列快照 = 未被本 turn 认领,气泡保留待其自己的
+        // user/message 原位替换;已出队且未落档 = 认领后被拒,
+        // 照旧回收
+        if self.pending_user_claimed {
+            let queued: std::collections::HashSet<&str> =
+                self.queue.iter().map(|e| e.id.as_str()).collect();
+            self.pending_user.retain(|p| queued.contains(p.id.as_str()));
+            self.pending_user_claimed = false;
+        }
+        // 排队中的压缩任务在回合结束后被驱动取走 → 晋升进行态
+        if self.compact_queued {
+            self.compact_queued = false;
+            self.compact_running = true;
+        }
+        let kind = ev.data["reason"]["kind"].as_str();
+        let aborted = kind == Some("aborted");
+        let errored = kind == Some("error");
+        // 终态收口:残留流式位熄灭(半截正文冻结——「已停止」pill
+        // 与动作行得以定稿;引擎对中断/错误路径不发 assistant/message
+        // 定稿,不在此熄灭则指示永不出现)
+        if aborted || errored {
+            for n in self.nodes.iter_mut() {
+                if let ChatNode::Assistant { streaming, .. } = n {
+                    *streaming = false;
                 }
-                // 新回合清掉上一个压缩的收尾态(失败行/完成闪不跨轮滞留)
-                if self.compact_progress.as_ref().is_some_and(|p| p.terminal()) {
-                    self.compact_progress = None;
-                }
-                self.compact_settled = None;
             }
-            "turn/end" => {
-                self.running = false;
-                // 乐观回收:hook 拒绝的 turn(user/message 未到)不残留
-                // 永久 pending 气泡;正常路径 user/message 已先到清空,
-                // 此处仅复位认领标记。驱动认领 steer(宿主通知)优先于
-                // pending,空闲期通知 turn 会夹在发送与认领之间——条目
-                // 仍在队列快照 = 未被本 turn 认领,气泡保留待其自己的
-                // user/message 原位替换;已出队且未落档 = 认领后被拒,
-                // 照旧回收
-                if self.pending_user_claimed {
-                    let queued: std::collections::HashSet<&str> =
-                        self.queue.iter().map(|e| e.id.as_str()).collect();
-                    self.pending_user.retain(|p| queued.contains(p.id.as_str()));
-                    self.pending_user_claimed = false;
-                }
-                // 排队中的压缩任务在回合结束后被驱动取走 → 晋升进行态
-                if self.compact_queued {
-                    self.compact_queued = false;
-                    self.compact_running = true;
-                }
-                let kind = ev.data["reason"]["kind"].as_str();
-                let aborted = kind == Some("aborted");
-                let errored = kind == Some("error");
-                // 终态收口:残留流式位熄灭(半截正文冻结——「已停止」pill
-                // 与动作行得以定稿;引擎对中断/错误路径不发 assistant/message
-                // 定稿,不在此熄灭则指示永不出现)
-                if aborted || errored {
-                    for n in self.nodes.iter_mut() {
-                        if let ChatNode::Assistant { streaming, .. } = n {
-                            *streaming = false;
-                        }
+        }
+        // 取消/错误收尾:等待退避中的重试行翻转「已取消」;
+        // 未落定的调用显式翻成「已停止」(amber 点,行上不残留
+        // 运行扫光;错误收口同理,否则平铺段残留永久扫光)
+        if aborted || errored {
+            for n in self.nodes.iter_mut() {
+                match n {
+                    ChatNode::Retry { state, .. } if *state == RetryState::Waiting => {
+                        *state = RetryState::Cancelled;
                     }
-                }
-                // 取消/错误收尾:等待退避中的重试行翻转「已取消」;
-                // 未落定的调用显式翻成「已停止」(amber 点,行上不残留
-                // 运行扫光;错误收口同理,否则平铺段残留永久扫光)
-                if aborted || errored {
-                    for n in self.nodes.iter_mut() {
-                        match n {
-                            ChatNode::Retry { state, .. } if *state == RetryState::Waiting => {
-                                *state = RetryState::Cancelled;
-                            }
-                            ChatNode::Tool { state, .. } if *state == ToolState::Running => {
-                                *state = ToolState::Stopped;
-                            }
-                            _ => {}
-                        }
+                    ChatNode::Tool { state, .. } if *state == ToolState::Running => {
+                        *state = ToolState::Stopped;
                     }
+                    _ => {}
                 }
-                // 错误终止(传输失败/悬挂超时):通告行替代收尾行
-                if kind == Some("error") {
-                    let detail = ev.data["reason"]["error"]["message"]
-                        .as_str()
-                        .map(str::to_string);
-                    self.push_node(ChatNode::Notice {
-                        key: format!("turn-error:{}", ev.seq),
-                        kind: NoticeKind::TurnError { detail },
+            }
+        }
+        // 错误终止(传输失败/悬挂超时):通告行替代收尾行
+        if kind == Some("error") {
+            let detail = ev.data["reason"]["error"]["message"]
+                .as_str()
+                .map(str::to_string);
+            self.push_node(ChatNode::Notice {
+                key: format!("turn-error:{}", ev.seq),
+                kind: NoticeKind::TurnError { detail },
+            });
+        } else {
+            // 工作区快照变更(turn/end 载荷;git 状态对比产出,
+            // bash 创建文件的盲区兜底):path 已在集合则跳过——
+            // present/diff 已给出更丰富的描述/统计,git 只补缺席。
+            // untracked 新文件带行数统计(added/removed)
+            if let Some(changes) = ev.data["changes"].as_array() {
+                for c in changes {
+                    let Some(p) = c["path"].as_str() else {
+                        continue;
+                    };
+                    if self.turn_deliverables.iter().any(|d| d.path == p) {
+                        continue;
+                    }
+                    let stat = match (c["added"].as_u64(), c["removed"].as_u64()) {
+                        (Some(a), Some(r)) => Some((a, r)),
+                        _ => None,
+                    };
+                    self.turn_deliverables.push(Deliverable {
+                        path: p.to_string(),
+                        description: None,
+                        stat,
+                        announced: false,
                     });
-                } else {
-                    // 工作区快照变更(turn/end 载荷;git 状态对比产出,
-                    // bash 创建文件的盲区兜底):path 已在集合则跳过——
-                    // present/diff 已给出更丰富的描述/统计,git 只补缺席。
-                    // untracked 新文件带行数统计(added/removed)
-                    if let Some(changes) = ev.data["changes"].as_array() {
-                        for c in changes {
-                            let Some(p) = c["path"].as_str() else {
-                                continue;
-                            };
-                            if self.turn_deliverables.iter().any(|d| d.path == p) {
-                                continue;
-                            }
-                            let stat = match (c["added"].as_u64(), c["removed"].as_u64()) {
-                                (Some(a), Some(r)) => Some((a, r)),
-                                _ => None,
-                            };
+                }
+            }
+            let deliverables = std::mem::take(&mut self.turn_deliverables);
+            let run_ms = self.turn_started_ms.map_or(0, |t0| (ev.time - t0).max(0));
+            self.turn_started_ms = None;
+            self.push_node(ChatNode::TurnTail {
+                key: format!("turn-end:{}", ev.seq),
+                aborted,
+                turn: ev.data["turn"].as_u64().unwrap_or(0),
+                ended_ms: ev.time,
+                run_ms,
+                deliverables,
+            });
+        }
+    }
+
+    /// user/message:按 `source.kind` 分流(分类权威)。真实用户消息建 User 行
+    /// 并回收同 id 的乐观气泡;注入上下文建 Context 行;结算 / 回发通知是
+    /// 模型侧输入,不建节点
+    fn on_user_message(&mut self, ev: &SessionEvent) {
+        // 分流(分类权威 source.kind):kind=user → 真实用户
+        // 消息;否则注入上下文 → 折叠「注入行」。事件序已由引擎保证
+        // 「真实用户先、注入后」,故无需 buffering,按 seq 直接追加。
+        let kind = ev.data["source"]["kind"].as_str().unwrap_or("user");
+        if kind == "user" {
+            self.push_node(ChatNode::User {
+                key: format!("user:{}", ev.seq),
+                text: content_text(&ev.data["content"]),
+                images: image_blocks(&ev.data["content"]),
+                files: file_blocks(&ev.data["content"]),
+                time: ev.time,
+            });
+            // 乐观气泡原位替换:载荷 id 与 RPC 回执 id 同源
+            // (宿主预分配贯通);历史重放的旧消息 id 不会命中
+            // 现存 pending,天然幂等
+            if let Some(id) = ev.data["id"].as_str() {
+                self.pending_user.retain(|p| p.id != id);
+            }
+        } else if matches!(
+            kind,
+            "subagent-settled" | "subagent-message" | "shell-job-settled" | "ask-answer"
+        ) {
+            // 结算/回发通知是**模型侧 turn 输入**(steer 注入),
+            // 不是对话内容:不建节点,转录完全不渲染(与 Claude
+            // Code 的 task-notification 同款形态——通知给模型,
+            // 用户看任务面板)。直播帧与历史折叠同走本分支,一处
+            // 判定即无「先渲染后折叠」的闪现;历史里消息本体仍在
+            // (模型可见),只是不进 UI
+        } else {
+            self.push_node(ChatNode::Context {
+                key: format!("ctx:{}", ev.seq),
+                content: content_text(&ev.data["content"]),
+                source: ev.data["source"].clone(),
+            });
+        }
+    }
+
+    /// ask 族生命周期:行状态机折叠(无 callId 的骑通道问询不建行)。
+    /// ask/requested:建问询行,带截止时刻(超时秒数 > 0 才有)
+    fn on_ask_requested(&mut self, ev: &SessionEvent) {
+        let Some(call) = ev.data["callId"].as_str() else {
+            return;
+        };
+        let timeout_sec = ev.data["timeoutSec"].as_i64().unwrap_or(-1);
+        let row = AskRowState {
+            rpc_id: ev.data["id"].as_str().unwrap_or_default().to_string(),
+            phase: AskPhase::Open,
+            questions: ev.data["questions"].clone(),
+            deadline_ms: (timeout_sec > 0).then(|| ev.time + timeout_sec.saturating_mul(1000)),
+            answers: None,
+        };
+        self.asks.insert(format!("call:{call}"), row);
+    }
+
+    /// ask/timed-out:问询行转「已继续」,撤掉截止时刻
+    fn on_ask_timed_out(&mut self, ev: &SessionEvent) {
+        if let Some(row) = self.ask_row_mut(&ev.data) {
+            row.phase = AskPhase::Continued;
+            row.deadline_ms = None;
+        }
+    }
+
+    /// ask/answered:问询行转「已答」,记答案
+    fn on_ask_answered(&mut self, ev: &SessionEvent) {
+        if let Some(row) = self.ask_row_mut(&ev.data) {
+            row.phase = AskPhase::Answered;
+            row.deadline_ms = None;
+            row.answers = Some(ev.data["answers"].clone());
+        }
+    }
+
+    /// ask/cancelled:问询行转「已取消」
+    fn on_ask_cancelled(&mut self, ev: &SessionEvent) {
+        if let Some(row) = self.ask_row_mut(&ev.data) {
+            row.phase = AskPhase::Cancelled;
+            row.deadline_ms = None;
+        }
+    }
+
+    /// assistant/chunk:正文增量拼到流式节点(空片段忽略)
+    fn on_assistant_chunk(&mut self, ev: &SessionEvent) {
+        let text = ev.data["chunk"]["text"].as_str().unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        self.content_ver = self.content_ver.wrapping_add(1);
+        self.with_streaming_node(&ev.data, |node| {
+            if let ChatNode::Assistant {
+                text: t, text_ver, ..
+            } = node
+            {
+                t.push_str(text);
+                *text_ver = text_ver.wrapping_add(1);
+            }
+        });
+    }
+
+    /// assistant/reasoning:推理增量拼到流式节点(空片段忽略)
+    fn on_assistant_reasoning(&mut self, ev: &SessionEvent) {
+        let text = ev.data["text"].as_str().unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        self.content_ver = self.content_ver.wrapping_add(1);
+        self.with_streaming_node(&ev.data, |node| {
+            // 增量是片段(逐 token,engine 逐条落档)——直接拼接;
+            // 换行属于内容本身
+            if let ChatNode::Assistant { reasoning, .. } = node {
+                reasoning.push_str(text);
+            }
+        });
+    }
+
+    /// 流式残段丢弃标记(重试前):清空该步流式缓冲,与引擎的
+    /// 累积重置同序——重放与实况同一可见语义(引擎重发前直接
+    /// 丢弃部分 chunks,RS 日志只追加,以标记达成)
+    fn on_stream_reset(&mut self, ev: &SessionEvent) {
+        let key = stream_key(&ev.data);
+        if let Some(ix) = self.position(&key)
+            && let ChatNode::Assistant {
+                text,
+                text_ver,
+                reasoning,
+                streaming,
+                ..
+            } = &mut self.nodes[ix]
+        {
+            text.clear();
+            *text_ver = text_ver.wrapping_add(1);
+            reasoning.clear();
+            *streaming = true;
+            self.content_ver = self.content_ver.wrapping_add(1);
+        }
+    }
+
+    /// LLM 重试:落折叠行(直播记退避截止时刻供倒计时;重放不记)
+    fn on_llm_retry(&mut self, ev: &SessionEvent) {
+        let key = format!("retry:{}", ev.seq);
+        self.push_node(ChatNode::Retry {
+            key,
+            retry: ev.data["retry"].as_u64().unwrap_or(0) as u32,
+            max_retries: ev.data["maxRetries"].as_u64().unwrap_or(0) as u32,
+            delay_ms: ev.data["delayMs"].as_u64().unwrap_or(0),
+            code: ev.data["code"].as_str().unwrap_or_default().to_string(),
+            message: ev.data["message"].as_str().unwrap_or_default().to_string(),
+            state: RetryState::Waiting,
+        });
+        if !self.merging {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(ev.data["delayMs"].as_u64().unwrap_or(0));
+            self.retry_deadlines
+                .insert(format!("retry:{}", ev.seq), deadline);
+        }
+    }
+
+    /// 退避结束、重发开始:最后一个等待中的重试行翻转「已重试」
+    fn on_llm_retry_started(&mut self) {
+        if let Some(ChatNode::Retry { state, .. }) = self.nodes.iter_mut().rev().find(|n| {
+            matches!(
+                n,
+                ChatNode::Retry {
+                    state: RetryState::Waiting,
+                    ..
+                }
+            )
+        }) {
+            *state = RetryState::Started;
+        }
+    }
+
+    /// assistant/message:定稿——流式节点换成终值并熄灭流式位(无 chunk 时
+    /// 直接建行);用量与消息 id 在场才覆盖
+    fn on_assistant_message(&mut self, ev: &SessionEvent) {
+        let key = stream_key(&ev.data);
+        let text = content_text(&ev.data["message"]["content"]);
+        let usage = ev.data.get("usage").filter(|u| !u.is_null()).cloned();
+        let message_id = ev.data["message"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        // 定稿:流式节点替换为终值(无 chunk 时也直接建)
+        match self.position(&key) {
+            Some(ix) => {
+                if let ChatNode::Assistant {
+                    text: t,
+                    text_ver,
+                    streaming,
+                    usage: u,
+                    message_id: mid,
+                    ..
+                } = &mut self.nodes[ix]
+                {
+                    if !text.is_empty() {
+                        *t = text;
+                        *text_ver = text_ver.wrapping_add(1);
+                        self.content_ver = self.content_ver.wrapping_add(1);
+                    }
+                    *streaming = false;
+                    if usage.is_some() {
+                        *u = usage;
+                    }
+                    if !message_id.is_empty() {
+                        *mid = message_id.clone();
+                    }
+                }
+            }
+            None => {
+                self.push_node(ChatNode::Assistant {
+                    key,
+                    text,
+                    text_ver: 1,
+                    reasoning: String::new(),
+                    streaming: false,
+                    usage,
+                    message_id,
+                });
+            }
+        }
+    }
+
+    /// tool/call:建工具行。`exit_plan_mode` 调用顺带派生计划草稿卡(参数解析
+    /// 失败不出卡;正文以 plan/submitted 为权威)
+    fn on_tool_call(&mut self, ev: &SessionEvent) {
+        let call_id = ev.data["callId"].as_str().unwrap_or_default().to_string();
+        let name = ev.data["name"].as_str().unwrap_or_default().to_string();
+        let arguments = ev.data["arguments"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.push_node(ChatNode::Tool {
+            summary: liuma_core::export::summarize_call(&name, &arguments),
+            key: format!("call:{call_id}"),
+            view: ev.data.get("view").filter(|v| !v.is_null()).cloned(),
+            name: name.clone(),
+            state: ToolState::Running,
+            arguments: arguments.clone(),
+            output: None,
+            images: Vec::new(),
+        });
+        // 计划卡调用派生:exit_plan_mode 的提交即出卡,
+        // 失败路径计划正文不再只活在 80 字符摘要里。参数解析失败
+        // 不出卡(与 plan/submitted 同判);正文以 plan/submitted
+        // 为权威,此处仅草稿态
+        if name == "exit_plan_mode"
+            && let Ok(args) = serde_json::from_str::<Value>(&arguments)
+            && let Some(plan) = args["plan"].as_str().filter(|p| !p.is_empty())
+        {
+            self.push_node(ChatNode::Plan {
+                key: format!("plan-call:{call_id}"),
+                plan: plan.to_string(),
+                status: PlanStatus::Draft,
+            });
+        }
+    }
+
+    /// tool/result:与工具行配对,补结果 / 失败态 / 视图 / 结果图片;按视图
+    /// 收集交付(present 宣告 ∪ diff 写入的并集,失败不收);计划调用失败时把
+    /// 仍在的草稿卡收口为 Failed
+    fn on_tool_result(&mut self, ev: &SessionEvent) {
+        // message.content[0].toolCallId 配对
+        let call_id = ev.data["message"]["content"][0]["toolCallId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let is_error = ev.data["message"]["content"][0]["isError"].as_bool();
+        let output = content_text(&ev.data["message"]["content"][0]["content"]);
+        // exit_plan_mode 错误结果的计划卡收口标记(节点借用结束后生效)
+        let mut plan_call_failed = false;
+        if let Some(ix) = self.position(&format!("call:{call_id}"))
+            && let ChatNode::Tool {
+                state,
+                output: o,
+                view,
+                images,
+                name,
+                ..
+            } = &mut self.nodes[ix]
+        {
+            *state = if is_error == Some(true) {
+                ToolState::Error
+            } else {
+                ToolState::Done
+            };
+            *o = Some(output);
+            // 计划卡失败收口在节点借用结束后执行(见块尾):
+            // exit_plan_mode 错误结果且未见 plan/submitted → Failed
+            plan_call_failed = is_error == Some(true) && name == "exit_plan_mode";
+            // result 侧视图权威替换:在场覆盖 call 意图,缺席清除
+            // (如编辑失败无 diff → 通用卡)
+            *view = ev.data.get("view").filter(|v| !v.is_null()).cloned();
+            // 结果图片(MCP 图片桥):引用数组权威替换
+            *images = ev
+                .data
+                .get("images")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            // 交付收集 = present 宣告 ∪ diff 写入的**并集**
+            // (视图驱动,不 switch 工具名;失败 is_error 不收)。
+            // 两层语义正交:present 宣告 = 交付层(描述,后到
+            // 覆盖),diff 写入 = 变更层(+N -M 统计,后到覆盖;
+            // 兼作改动卡的兜底角色)。字段各自动更新,相遇时
+            // 互补而非互斥。
+            if is_error != Some(true)
+                && let Some(v) = &*view
+            {
+                if v["card"].as_str() == Some("present")
+                    && let Some(p) = v["path"].as_str()
+                {
+                    let desc = v["description"].as_str().map(str::to_string);
+                    match self.turn_deliverables.iter_mut().find(|d| d.path == p) {
+                        Some(d) => {
+                            d.description = desc;
+                            d.announced = true;
+                        }
+                        None => {
                             self.turn_deliverables.push(Deliverable {
                                 path: p.to_string(),
-                                description: None,
-                                stat,
-                                announced: false,
+                                description: desc,
+                                stat: None,
+                                announced: true,
                             });
                         }
                     }
-                    let deliverables = std::mem::take(&mut self.turn_deliverables);
-                    let run_ms = self.turn_started_ms.map_or(0, |t0| (ev.time - t0).max(0));
-                    self.turn_started_ms = None;
-                    self.push_node(ChatNode::TurnTail {
-                        key: format!("turn-end:{}", ev.seq),
-                        aborted,
-                        turn: ev.data["turn"].as_u64().unwrap_or(0),
-                        ended_ms: ev.time,
-                        run_ms,
-                        deliverables,
-                    });
-                }
-            }
-            "user/message" => {
-                // 分流(分类权威 source.kind):kind=user → 真实用户
-                // 消息;否则注入上下文 → 折叠「注入行」。事件序已由引擎保证
-                // 「真实用户先、注入后」,故无需 buffering,按 seq 直接追加。
-                let kind = ev.data["source"]["kind"].as_str().unwrap_or("user");
-                if kind == "user" {
-                    self.push_node(ChatNode::User {
-                        key: format!("user:{}", ev.seq),
-                        text: content_text(&ev.data["content"]),
-                        images: image_blocks(&ev.data["content"]),
-                        files: file_blocks(&ev.data["content"]),
-                        time: ev.time,
-                    });
-                    // 乐观气泡原位替换:载荷 id 与 RPC 回执 id 同源
-                    // (宿主预分配贯通);历史重放的旧消息 id 不会命中
-                    // 现存 pending,天然幂等
-                    if let Some(id) = ev.data["id"].as_str() {
-                        self.pending_user.retain(|p| p.id != id);
-                    }
-                } else if matches!(
-                    kind,
-                    "subagent-settled" | "subagent-message" | "shell-job-settled" | "ask-answer"
-                ) {
-                    // 结算/回发通知是**模型侧 turn 输入**(steer 注入),
-                    // 不是对话内容:不建节点,转录完全不渲染(与 Claude
-                    // Code 的 task-notification 同款形态——通知给模型,
-                    // 用户看任务面板)。直播帧与历史折叠同走本分支,一处
-                    // 判定即无「先渲染后折叠」的闪现;历史里消息本体仍在
-                    // (模型可见),只是不进 UI
-                } else {
-                    self.push_node(ChatNode::Context {
-                        key: format!("ctx:{}", ev.seq),
-                        content: content_text(&ev.data["content"]),
-                        source: ev.data["source"].clone(),
-                    });
-                }
-            }
-            // ask 族生命周期:行状态机折叠(无 callId 的骑通道问询不建行)
-            "ask/requested" => {
-                let Some(call) = ev.data["callId"].as_str() else {
-                    return;
-                };
-                let timeout_sec = ev.data["timeoutSec"].as_i64().unwrap_or(-1);
-                let row = AskRowState {
-                    rpc_id: ev.data["id"].as_str().unwrap_or_default().to_string(),
-                    phase: AskPhase::Open,
-                    questions: ev.data["questions"].clone(),
-                    deadline_ms: (timeout_sec > 0)
-                        .then(|| ev.time + timeout_sec.saturating_mul(1000)),
-                    answers: None,
-                };
-                self.asks.insert(format!("call:{call}"), row);
-            }
-            "ask/timed-out" => {
-                if let Some(row) = self.ask_row_mut(&ev.data) {
-                    row.phase = AskPhase::Continued;
-                    row.deadline_ms = None;
-                }
-            }
-            "ask/answered" => {
-                if let Some(row) = self.ask_row_mut(&ev.data) {
-                    row.phase = AskPhase::Answered;
-                    row.deadline_ms = None;
-                    row.answers = Some(ev.data["answers"].clone());
-                }
-            }
-            "ask/cancelled" => {
-                if let Some(row) = self.ask_row_mut(&ev.data) {
-                    row.phase = AskPhase::Cancelled;
-                    row.deadline_ms = None;
-                }
-            }
-            "agent/inbox/spliced" => {
-                // 队列簿记(durable inbox):入队/编辑/转移的 inserted
-                // 是重放素材,不是对话内容——排队条目经 session/queue 帧
-                // 呈现,认领后由 user/message 渲染(避免重启后双渲染)
-            }
-            "assistant/chunk" => {
-                let text = ev.data["chunk"]["text"].as_str().unwrap_or_default();
-                if text.is_empty() {
-                    return;
-                }
-                self.content_ver = self.content_ver.wrapping_add(1);
-                self.with_streaming_node(&ev.data, |node| {
-                    if let ChatNode::Assistant {
-                        text: t, text_ver, ..
-                    } = node
-                    {
-                        t.push_str(text);
-                        *text_ver = text_ver.wrapping_add(1);
-                    }
-                });
-            }
-            "assistant/reasoning" => {
-                let text = ev.data["text"].as_str().unwrap_or_default();
-                if text.is_empty() {
-                    return;
-                }
-                self.content_ver = self.content_ver.wrapping_add(1);
-                self.with_streaming_node(&ev.data, |node| {
-                    // 增量是片段(逐 token,engine 逐条落档)——直接拼接;
-                    // 换行属于内容本身
-                    if let ChatNode::Assistant { reasoning, .. } = node {
-                        reasoning.push_str(text);
-                    }
-                });
-            }
-            // 流式残段丢弃标记(重试前):清空该步流式缓冲,与引擎的
-            // 累积重置同序——重放与实况同一可见语义(引擎重发前直接
-            // 丢弃部分 chunks,RS 日志只追加,以标记达成)
-            "assistant/stream-reset" => {
-                let key = stream_key(&ev.data);
-                if let Some(ix) = self.position(&key)
-                    && let ChatNode::Assistant {
-                        text,
-                        text_ver,
-                        reasoning,
-                        streaming,
-                        ..
-                    } = &mut self.nodes[ix]
+                } else if v["card"].as_str() == Some("diff")
+                    && let Some(diffs) = v["diffs"].as_array()
                 {
-                    text.clear();
-                    *text_ver = text_ver.wrapping_add(1);
-                    reasoning.clear();
-                    *streaming = true;
-                    self.content_ver = self.content_ver.wrapping_add(1);
-                }
-            }
-            // LLM 重试:落折叠行(直播记退避截止时刻供倒计时;重放不记)
-            "llm/retry" => {
-                let key = format!("retry:{}", ev.seq);
-                self.push_node(ChatNode::Retry {
-                    key,
-                    retry: ev.data["retry"].as_u64().unwrap_or(0) as u32,
-                    max_retries: ev.data["maxRetries"].as_u64().unwrap_or(0) as u32,
-                    delay_ms: ev.data["delayMs"].as_u64().unwrap_or(0),
-                    code: ev.data["code"].as_str().unwrap_or_default().to_string(),
-                    message: ev.data["message"].as_str().unwrap_or_default().to_string(),
-                    state: RetryState::Waiting,
-                });
-                if !self.merging {
-                    let deadline = std::time::Instant::now()
-                        + std::time::Duration::from_millis(
-                            ev.data["delayMs"].as_u64().unwrap_or(0),
-                        );
-                    self.retry_deadlines
-                        .insert(format!("retry:{}", ev.seq), deadline);
-                }
-            }
-            // 退避结束、重发开始:最后一个等待中的重试行翻转「已重试」
-            "llm/retry-started" => {
-                if let Some(ChatNode::Retry { state, .. }) = self.nodes.iter_mut().rev().find(|n| {
-                    matches!(
-                        n,
-                        ChatNode::Retry {
-                            state: RetryState::Waiting,
-                            ..
-                        }
-                    )
-                }) {
-                    *state = RetryState::Started;
-                }
-            }
-            "assistant/message" => {
-                let key = stream_key(&ev.data);
-                let text = content_text(&ev.data["message"]["content"]);
-                let usage = ev.data.get("usage").filter(|u| !u.is_null()).cloned();
-                let message_id = ev.data["message"]["id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                // 定稿:流式节点替换为终值(无 chunk 时也直接建)
-                match self.position(&key) {
-                    Some(ix) => {
-                        if let ChatNode::Assistant {
-                            text: t,
-                            text_ver,
-                            streaming,
-                            usage: u,
-                            message_id: mid,
-                            ..
-                        } = &mut self.nodes[ix]
-                        {
-                            if !text.is_empty() {
-                                *t = text;
-                                *text_ver = text_ver.wrapping_add(1);
-                                self.content_ver = self.content_ver.wrapping_add(1);
-                            }
-                            *streaming = false;
-                            if usage.is_some() {
-                                *u = usage;
-                            }
-                            if !message_id.is_empty() {
-                                *mid = message_id.clone();
-                            }
-                        }
-                    }
-                    None => {
-                        self.push_node(ChatNode::Assistant {
-                            key,
-                            text,
-                            text_ver: 1,
-                            reasoning: String::new(),
-                            streaming: false,
-                            usage,
-                            message_id,
-                        });
-                    }
-                }
-            }
-            "tool/call" => {
-                let call_id = ev.data["callId"].as_str().unwrap_or_default().to_string();
-                let name = ev.data["name"].as_str().unwrap_or_default().to_string();
-                let arguments = ev.data["arguments"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                self.push_node(ChatNode::Tool {
-                    summary: liuma_core::export::summarize_call(&name, &arguments),
-                    key: format!("call:{call_id}"),
-                    view: ev.data.get("view").filter(|v| !v.is_null()).cloned(),
-                    name: name.clone(),
-                    state: ToolState::Running,
-                    arguments: arguments.clone(),
-                    output: None,
-                    images: Vec::new(),
-                });
-                // 计划卡调用派生:exit_plan_mode 的提交即出卡,
-                // 失败路径计划正文不再只活在 80 字符摘要里。参数解析失败
-                // 不出卡(与 plan/submitted 同判);正文以 plan/submitted
-                // 为权威,此处仅草稿态
-                if name == "exit_plan_mode"
-                    && let Ok(args) = serde_json::from_str::<Value>(&arguments)
-                    && let Some(plan) = args["plan"].as_str().filter(|p| !p.is_empty())
-                {
-                    self.push_node(ChatNode::Plan {
-                        key: format!("plan-call:{call_id}"),
-                        plan: plan.to_string(),
-                        status: PlanStatus::Draft,
-                    });
-                }
-            }
-            "tool/result" => {
-                // message.content[0].toolCallId 配对
-                let call_id = ev.data["message"]["content"][0]["toolCallId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                let is_error = ev.data["message"]["content"][0]["isError"].as_bool();
-                let output = content_text(&ev.data["message"]["content"][0]["content"]);
-                // exit_plan_mode 错误结果的计划卡收口标记(节点借用结束后生效)
-                let mut plan_call_failed = false;
-                if let Some(ix) = self.position(&format!("call:{call_id}"))
-                    && let ChatNode::Tool {
-                        state,
-                        output: o,
-                        view,
-                        images,
-                        name,
-                        ..
-                    } = &mut self.nodes[ix]
-                {
-                    *state = if is_error == Some(true) {
-                        ToolState::Error
-                    } else {
-                        ToolState::Done
-                    };
-                    *o = Some(output);
-                    // 计划卡失败收口在节点借用结束后执行(见块尾):
-                    // exit_plan_mode 错误结果且未见 plan/submitted → Failed
-                    plan_call_failed = is_error == Some(true) && name == "exit_plan_mode";
-                    // result 侧视图权威替换:在场覆盖 call 意图,缺席清除
-                    // (如编辑失败无 diff → 通用卡)
-                    *view = ev.data.get("view").filter(|v| !v.is_null()).cloned();
-                    // 结果图片(MCP 图片桥):引用数组权威替换
-                    *images = ev
-                        .data
-                        .get("images")
-                        .and_then(|v| v.as_array().cloned())
-                        .unwrap_or_default();
-                    // 交付收集 = present 宣告 ∪ diff 写入的**并集**
-                    // (视图驱动,不 switch 工具名;失败 is_error 不收)。
-                    // 两层语义正交:present 宣告 = 交付层(描述,后到
-                    // 覆盖),diff 写入 = 变更层(+N -M 统计,后到覆盖;
-                    // 兼作改动卡的兜底角色)。字段各自动更新,相遇时
-                    // 互补而非互斥。
-                    if is_error != Some(true)
-                        && let Some(v) = &*view
-                    {
-                        if v["card"].as_str() == Some("present")
-                            && let Some(p) = v["path"].as_str()
-                        {
-                            let desc = v["description"].as_str().map(str::to_string);
-                            match self.turn_deliverables.iter_mut().find(|d| d.path == p) {
-                                Some(d) => {
-                                    d.description = desc;
-                                    d.announced = true;
-                                }
-                                None => {
-                                    self.turn_deliverables.push(Deliverable {
-                                        path: p.to_string(),
-                                        description: desc,
-                                        stat: None,
-                                        announced: true,
-                                    });
-                                }
-                            }
-                        } else if v["card"].as_str() == Some("diff")
-                            && let Some(diffs) = v["diffs"].as_array()
-                        {
-                            for d in diffs {
-                                if let Some(p) = d["path"].as_str() {
-                                    // 最后一次编辑的统计(最终态语义);
-                                    // 新建(old 缺席)= +N -0
-                                    let stat = Some((
-                                        d["newText"]
-                                            .as_str()
-                                            .map_or(0, |t| t.lines().count() as u64),
-                                        d["oldText"]
-                                            .as_str()
-                                            .map_or(0, |t| t.lines().count() as u64),
-                                    ));
-                                    match self.turn_deliverables.iter_mut().find(|x| x.path == p) {
-                                        Some(x) => x.stat = stat,
-                                        None => self.turn_deliverables.push(Deliverable {
-                                            path: p.to_string(),
-                                            description: None,
-                                            stat,
-                                            announced: false,
-                                        }),
-                                    }
-                                }
+                    for d in diffs {
+                        if let Some(p) = d["path"].as_str() {
+                            // 最后一次编辑的统计(最终态语义);
+                            // 新建(old 缺席)= +N -0
+                            let stat = Some((
+                                d["newText"]
+                                    .as_str()
+                                    .map_or(0, |t| t.lines().count() as u64),
+                                d["oldText"]
+                                    .as_str()
+                                    .map_or(0, |t| t.lines().count() as u64),
+                            ));
+                            match self.turn_deliverables.iter_mut().find(|x| x.path == p) {
+                                Some(x) => x.stat = stat,
+                                None => self.turn_deliverables.push(Deliverable {
+                                    path: p.to_string(),
+                                    description: None,
+                                    stat,
+                                    announced: false,
+                                }),
                             }
                         }
                     }
                 }
-                // 计划卡失败收口:错误结果且草稿卡仍在(未见
-                // plan/submitted)→ Failed,计划正文保留可见
-                if plan_call_failed
-                    && let Some(ChatNode::Plan { status, .. }) =
-                        self.nodes.iter_mut().rev().find(|n| {
-                            matches!(
-                                n,
-                                ChatNode::Plan {
-                                    status: PlanStatus::Draft,
-                                    ..
-                                }
-                            )
-                        })
-                {
-                    *status = PlanStatus::Failed;
-                }
             }
-            // 计划归档四件:submitted 把就近调用派生草稿卡转正(同一提交
-            // 只一张卡;正文以本事件为权威);无草稿卡(旧日志/参数解析
-            // 失败)退回落新卡。approved/declined/cancelled 更新最后一个
-            // 待批节点的状态(事件序保证配对)
-            "plan/submitted" => {
-                let plan = ev.data["plan"].as_str().unwrap_or_default().to_string();
-                if let Some(ChatNode::Plan {
-                    plan: p, status, ..
-                }) = self.nodes.iter_mut().rev().find(|n| {
-                    matches!(
-                        n,
-                        ChatNode::Plan {
-                            status: PlanStatus::Draft,
-                            ..
-                        }
-                    )
-                }) {
-                    *p = plan;
-                    *status = PlanStatus::Pending;
-                } else {
-                    self.push_indexed(ChatNode::Plan {
-                        key: format!("plan:{}", ev.seq),
-                        plan,
-                        status: PlanStatus::Pending,
-                    });
-                }
-            }
-            // 压缩标记行(历史折叠落档;标记行不
-            // 替换被折叠的转写行,展开看摘要)。终局清进行/排队位
-            "compaction/summary" => {
-                self.compact_running = false;
-                self.compact_queued = false;
-                if self.compact_progress.take().is_some() {
-                    // 完成闪:有进度会话收尾才闪(重放/无进度路径不闪)
-                    self.compact_settled =
-                        Some((format!("cpt:{}", ev.seq), std::time::Instant::now()));
-                }
-                self.push_indexed(ChatNode::Compaction {
-                    key: format!("cpt:{}", ev.seq),
-                    items: ev.data["items"].as_u64(),
-                    tokens: ev.data["shadowedTokens"].as_u64(),
-                    pruned: ev.data["prunedItems"].as_u64(),
-                });
-            }
-            // 压缩进度(相位 + 真实已生成字符数;引擎按 200ms/64 字符
-            // 节流)。进行相位置位并驱动进度行;done 只清进度(summary
-            // 先到,完成闪挂在标记行);failed 留一行「压缩未完成」——
-            // 自动路径的失败没有 compaction/error,这里是唯一信号
-            "compaction/progress" => {
-                let phase = ev.data["phase"].as_str().unwrap_or_default();
-                let progress = CompactProgress {
-                    phase: phase.to_string(),
-                    generated_chars: ev.data["generatedChars"].as_u64().unwrap_or(0),
-                    elapsed_ms: ev.data["elapsedMs"].as_u64().unwrap_or(0),
-                    estimated_tokens: ev.data["estimatedTokens"].as_u64().unwrap_or(0),
-                    through_seq: ev.data["throughSeq"].as_u64().unwrap_or(0),
-                };
-                match phase {
-                    "done" => {
-                        self.compact_progress = None;
-                        self.compact_running = false;
-                        self.compact_queued = false;
-                    }
-                    "failed" => {
-                        self.compact_running = false;
-                        self.compact_queued = false;
-                        self.compact_progress = Some(progress);
-                    }
-                    _ => {
-                        self.compact_running = true;
-                        self.compact_queued = false;
-                        self.compact_progress = Some(progress);
-                    }
-                }
-            }
-            // 压缩终局失败/空(kind 区分:empty=无历史可压 → 中性状态行,
-            // 文案渲染期换词典(宿主常量是英文;照 `(tool call only)` 先例,
-            // 事件原文不动);error=真实失败 → 红色告警行,文本=消息原文
-            // (错误态直显 settlement))
-            "compaction/error" => {
-                self.compact_running = false;
-                self.compact_queued = false;
-                let msg = ev.data["message"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| t!("chat.unknown_error").into_owned());
-                if ev.data["kind"].as_str() == Some("empty") {
-                    self.push_node(ChatNode::CompactStatus {
-                        key: format!("cpt-empty:{}", ev.seq),
-                    });
-                } else {
-                    self.push_node(ChatNode::Notice {
-                        key: format!("cpt-err:{}", ev.seq),
-                        kind: NoticeKind::Compaction {
-                            text: msg.to_string(),
-                        },
-                    });
-                }
-            }
-            "plan/approved" | "plan/declined" | "plan/cancelled" => {
-                let status = match ev.ty.as_str() {
-                    "plan/approved" => PlanStatus::Approved,
-                    "plan/declined" => PlanStatus::Declined,
-                    _ => PlanStatus::Cancelled,
-                };
-                // 事件序保证配对:更新最后一个待批计划节点 →
-                // 归档卡状态徽标随之变化(拒绝/取消的界面反馈);
-                // Draft 一并防御(终局先于 submitted 的异常序)
-                if let Some(ChatNode::Plan { status: s, .. }) =
-                    self.nodes.iter_mut().rev().find(|n| {
-                        matches!(
-                            n,
-                            ChatNode::Plan {
-                                status: PlanStatus::Pending | PlanStatus::Draft,
-                                ..
-                            }
-                        )
-                    })
-                {
-                    *s = status;
-                }
-            }
-            "todo/write" => {
-                self.todos = ev.data["todos"]
-                    .as_array()
-                    .map(|list| {
-                        list.iter()
-                            .map(|t| TodoItem {
-                                content: t["content"].as_str().unwrap_or_default().into(),
-                                status: t["status"].as_str().unwrap_or("pending").into(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            }
-            "plan/mode" => {
-                self.plan_mode = ev.data["active"].as_bool().unwrap_or(false);
-            }
-            _ => {}
         }
+        // 计划卡失败收口:错误结果且草稿卡仍在(未见
+        // plan/submitted)→ Failed,计划正文保留可见
+        if plan_call_failed
+            && let Some(ChatNode::Plan { status, .. }) = self.nodes.iter_mut().rev().find(|n| {
+                matches!(
+                    n,
+                    ChatNode::Plan {
+                        status: PlanStatus::Draft,
+                        ..
+                    }
+                )
+            })
+        {
+            *status = PlanStatus::Failed;
+        }
+    }
+
+    /// 计划归档四件之一:submitted 把就近的草稿卡转正(同一提交只一张卡;
+    /// 正文以本事件为权威);无草稿卡(旧日志 / 参数解析失败)退回落新卡
+    fn on_plan_submitted(&mut self, ev: &SessionEvent) {
+        let plan = ev.data["plan"].as_str().unwrap_or_default().to_string();
+        if let Some(ChatNode::Plan {
+            plan: p, status, ..
+        }) = self.nodes.iter_mut().rev().find(|n| {
+            matches!(
+                n,
+                ChatNode::Plan {
+                    status: PlanStatus::Draft,
+                    ..
+                }
+            )
+        }) {
+            *p = plan;
+            *status = PlanStatus::Pending;
+        } else {
+            self.push_indexed(ChatNode::Plan {
+                key: format!("plan:{}", ev.seq),
+                plan,
+                status: PlanStatus::Pending,
+            });
+        }
+    }
+
+    /// 压缩标记行(历史折叠落档;标记行不
+    /// 替换被折叠的转写行,展开看摘要)。终局清进行/排队位
+    fn on_compaction_summary(&mut self, ev: &SessionEvent) {
+        self.compact_running = false;
+        self.compact_queued = false;
+        if self.compact_progress.take().is_some() {
+            // 完成闪:有进度会话收尾才闪(重放/无进度路径不闪)
+            self.compact_settled = Some((format!("cpt:{}", ev.seq), std::time::Instant::now()));
+        }
+        self.push_indexed(ChatNode::Compaction {
+            key: format!("cpt:{}", ev.seq),
+            items: ev.data["items"].as_u64(),
+            tokens: ev.data["shadowedTokens"].as_u64(),
+            pruned: ev.data["prunedItems"].as_u64(),
+        });
+    }
+
+    /// 压缩进度(相位 + 真实已生成字符数;引擎按 200ms/64 字符
+    /// 节流)。进行相位置位并驱动进度行;done 只清进度(summary
+    /// 先到,完成闪挂在标记行);failed 留一行「压缩未完成」——
+    /// 自动路径的失败没有 compaction/error,这里是唯一信号
+    fn on_compaction_progress(&mut self, ev: &SessionEvent) {
+        let phase = ev.data["phase"].as_str().unwrap_or_default();
+        let progress = CompactProgress {
+            phase: phase.to_string(),
+            generated_chars: ev.data["generatedChars"].as_u64().unwrap_or(0),
+            elapsed_ms: ev.data["elapsedMs"].as_u64().unwrap_or(0),
+            estimated_tokens: ev.data["estimatedTokens"].as_u64().unwrap_or(0),
+            through_seq: ev.data["throughSeq"].as_u64().unwrap_or(0),
+        };
+        match phase {
+            "done" => {
+                self.compact_progress = None;
+                self.compact_running = false;
+                self.compact_queued = false;
+            }
+            "failed" => {
+                self.compact_running = false;
+                self.compact_queued = false;
+                self.compact_progress = Some(progress);
+            }
+            _ => {
+                self.compact_running = true;
+                self.compact_queued = false;
+                self.compact_progress = Some(progress);
+            }
+        }
+    }
+
+    /// 压缩终局失败/空(kind 区分:empty=无历史可压 → 中性状态行,
+    /// 文案渲染期换词典(宿主常量是英文;照 `(tool call only)` 先例,
+    /// 事件原文不动);error=真实失败 → 红色告警行,文本=消息原文
+    /// (错误态直显 settlement))
+    fn on_compaction_error(&mut self, ev: &SessionEvent) {
+        self.compact_running = false;
+        self.compact_queued = false;
+        let msg = ev.data["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| t!("chat.unknown_error").into_owned());
+        if ev.data["kind"].as_str() == Some("empty") {
+            self.push_node(ChatNode::CompactStatus {
+                key: format!("cpt-empty:{}", ev.seq),
+            });
+        } else {
+            self.push_node(ChatNode::Notice {
+                key: format!("cpt-err:{}", ev.seq),
+                kind: NoticeKind::Compaction {
+                    text: msg.to_string(),
+                },
+            });
+        }
+    }
+
+    /// 计划归档其余三件:approved / declined / cancelled 更新最后一个待批
+    /// 计划节点的状态(事件序保证配对;Draft 一并防御——终局先于 submitted 的
+    /// 异常序)
+    fn on_plan_resolved(&mut self, ev: &SessionEvent) {
+        let status = match ev.ty.as_str() {
+            "plan/approved" => PlanStatus::Approved,
+            "plan/declined" => PlanStatus::Declined,
+            _ => PlanStatus::Cancelled,
+        };
+        // 事件序保证配对:更新最后一个待批计划节点 →
+        // 归档卡状态徽标随之变化(拒绝/取消的界面反馈);
+        // Draft 一并防御(终局先于 submitted 的异常序)
+        if let Some(ChatNode::Plan { status: s, .. }) = self.nodes.iter_mut().rev().find(|n| {
+            matches!(
+                n,
+                ChatNode::Plan {
+                    status: PlanStatus::Pending | PlanStatus::Draft,
+                    ..
+                }
+            )
+        }) {
+            *s = status;
+        }
+    }
+
+    /// todo/write:整表替换任务清单
+    fn on_todo_write(&mut self, ev: &SessionEvent) {
+        self.todos = ev.data["todos"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .map(|t| TodoItem {
+                        content: t["content"].as_str().unwrap_or_default().into(),
+                        status: t["status"].as_str().unwrap_or("pending").into(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    /// plan/mode:计划模式开关
+    fn on_plan_mode(&mut self, ev: &SessionEvent) {
+        self.plan_mode = ev.data["active"].as_bool().unwrap_or(false);
     }
 
     /// 尾部追加已定位的节点并登记 key 索引(调用方负责 key 去重语义)
