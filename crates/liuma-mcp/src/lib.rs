@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 use liuma_agent_loop::CancelToken;
 use liuma_agent_loop::tools::{ToolCallRequest, ToolOutput, ToolPort};
@@ -915,12 +916,12 @@ async fn connect_loop(
                 // 配置型错误:不重连,立即终态
                 *state.peer.lock().await = None;
                 notify(McpStatusEvent::Failed(e.clone()));
-                eprintln!("[liuma-mcp {}] permanent failure: {e}", config.server_name);
+                error!("[liuma-mcp {}] permanent failure: {e}", config.server_name);
                 return;
             }
             Err(GenerationError::Failed(e)) => {
                 *state.peer.lock().await = None;
-                eprintln!(
+                warn!(
                     "[liuma-mcp {}] connection attempt failed: {e}",
                     config.server_name
                 );
@@ -947,7 +948,7 @@ async fn connect_loop(
                         }
                         _ = &mut death => {
                             *state.peer.lock().await = None;
-                            eprintln!("[liuma-mcp {}] connection lost", config.server_name);
+                            warn!("[liuma-mcp {}] connection lost", config.server_name);
                             break;
                         }
                         _ = cancel.cancelled() => {
@@ -968,7 +969,7 @@ async fn connect_loop(
             let msg = format!(
                 "MCP server 连续 {RECONNECT_MAX_ATTEMPTS} 次重连失败,已放弃(工具已注销);可在设置中修改配置或重启该 server"
             );
-            eprintln!(
+            error!(
                 "[liuma-mcp {}] giving up after {RECONNECT_MAX_ATTEMPTS} consecutive failed reconnect attempts",
                 config.server_name
             );
@@ -980,7 +981,7 @@ async fn connect_loop(
             max_attempts: RECONNECT_MAX_ATTEMPTS,
             delay_ms: delay.as_millis() as u64,
         });
-        eprintln!(
+        info!(
             "[liuma-mcp {}] reconnecting in {}ms (attempt {failed_attempts}/{RECONNECT_MAX_ATTEMPTS})",
             config.server_name,
             delay.as_millis()

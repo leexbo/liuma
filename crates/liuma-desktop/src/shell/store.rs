@@ -2,6 +2,7 @@
 //! App 是唯一状态收口;UI 组件只读渲染 + 调 handler。
 
 use std::collections::HashMap;
+use tracing::warn;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{App, AppContext, Context, Window};
@@ -144,6 +145,7 @@ impl Drop for AppStore {
     fn drop(&mut self) {
         if let Some(root) = self.temp_root.take() {
             if std::thread::panicking() {
+                // verify-logging: allow: 测试取证提示——测试进程不装 subscriber,须直写 stderr
                 eprintln!("[temp-keep] 测试失败,临时根保留取证:{}", root.display());
             } else {
                 let _ = std::fs::remove_dir_all(&root);
@@ -336,7 +338,7 @@ impl AppStore {
             if let Some(h) = window
                 && let Err(e) = h.update(cx, |_, window, cx| f(window, cx))
             {
-                eprintln!("[dialog] 窗口句柄执行失败: {e}");
+                warn!("[dialog] 窗口句柄执行失败: {e}");
             }
         });
     }
@@ -839,11 +841,11 @@ impl AppStore {
                     Ok(Ok(_)) => {}
                     // fail-loud:此前静默吞错,锚点栏恒空且零痕迹
                     // (探针实测 index=0 无法归因)
-                    Ok(Err(e)) => eprintln!(
+                    Ok(Err(e)) => warn!(
                         "[liuma-desktop] 锚点索引拉取被拒: {} ({})",
                         e.message, e.code
                     ),
-                    Err(e) => eprintln!("[liuma-desktop] 锚点索引拉取失败: {e}"),
+                    Err(e) => warn!("[liuma-desktop] 锚点索引拉取失败: {e}"),
                 }
             });
         })

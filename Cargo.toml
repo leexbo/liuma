@@ -12,6 +12,7 @@ members = [
     "crates/liuma-hooks",
     "crates/liuma-host",
     "crates/liuma-llm",
+    "crates/liuma-logging",
     "crates/liuma-sandbox",
     "crates/liuma-session",
     "crates/liuma-attachment",
@@ -81,6 +82,7 @@ liuma-attachment = { path = "crates/liuma-attachment" }
 liuma-core = { path = "crates/liuma-core" }
 liuma-hooks = { path = "crates/liuma-hooks" }
 liuma-host = { path = "crates/liuma-host" }
+liuma-logging = { path = "crates/liuma-logging" }
 liuma-session = { path = "crates/liuma-session" }
 liuma-compaction = { path = "crates/liuma-compaction" }
 liuma-plan = { path = "crates/liuma-plan" }
@@ -136,6 +138,11 @@ pdf-render = "1.0"
 # Windows 沙箱后端(受限令牌 / 能力 SID 授权 / Job Object)。纯 Rust 绑定,
 # 无 C 交付物;feature 集由消费方按需声明
 windows-sys = { version = "0.61", default-features = false }
+# 结构化日志。版本取 Cargo.lock 里既有的传递依赖版本(gpui 链带入同一份),
+# 不升版;subscriber 只由 liuma-logging(二进制入口的装配)依赖
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2.5"
 
 [profile.dev]
 # 全量 debuginfo 下 wasmtime+turso 构建达数十 GB;行号表足够日常调试

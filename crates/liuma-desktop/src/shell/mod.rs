@@ -15,6 +15,7 @@ mod statusbar;
 mod topbar;
 
 use crate::kits::modals::attachment_toast_card;
+use tracing::info;
 
 use gpui_kit::component::StyledExt;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -464,10 +465,10 @@ impl Render for WorkspaceView {
                 .unwrap_or(0);
             if T0.load(Ordering::Relaxed) == 0 {
                 T0.store(now, Ordering::Relaxed);
-                eprintln!("[t3] render #1 (基准)");
+                info!(target: "probe", "[t3] render #1 (基准)");
             } else {
                 let n = N.fetch_add(1, Ordering::Relaxed) + 2;
-                eprintln!("[t3] render #{n} +{}ms", now - T0.load(Ordering::Relaxed));
+                info!(target: "probe", "[t3] render #{n} +{}ms", now - T0.load(Ordering::Relaxed));
             }
         }
         // 渲染期窗口态回写:composer 延迟清空 + 消息列虚拟化对齐
@@ -519,7 +520,7 @@ impl Render for WorkspaceView {
         if std::env::var_os("LIUMA_PROBE").is_some() {
             let ms = flush_t0.elapsed().as_secs_f64() * 1000.;
             if ms >= 2. {
-                eprintln!("[t3] flush {ms:.1}ms (行槽/流式重测/轨迹)");
+                info!(target: "probe", "[t3] flush {ms:.1}ms (行槽/流式重测/轨迹)");
             }
         }
         let st = self.store.read(cx);

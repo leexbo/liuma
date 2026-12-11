@@ -12,7 +12,7 @@
 //! 为什么运行时绘制:qlmanage 栅格化 `app-icon.svg.png` 输出纯黑
 //! (缩放 transform 处理问题),弃离线产物走绘制;全 objc2 系(与
 //! gpui 同源锁定版本),无新增 C 交付物。解析/布局是纯函数可单测;
-//! 绘制失败仅 eprintln 跳过,绝不 panic(装饰性图标,失败无害)。
+//! 绘制失败仅记一条告警跳过,绝不 panic(装饰性图标,失败无害)。
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -22,6 +22,7 @@ use objc2_core_graphics::{
     CGImageAlphaInfo,
 };
 use objc2_foundation::NSSize;
+use tracing::{debug, warn};
 
 // NSImage::alloc() 由 AnyThread trait 提供(0.3.2 绑定将 NSImage 声明为
 // AnyThread;MainThreadOnly 类型才带 mtm 参数版本)
@@ -345,18 +346,18 @@ fn render(layers: &[LogoLayer], viewbox: (f64, f64, f64, f64)) -> Option<Retaine
     ))
 }
 
-/// 设置 Dock 图标(须主线程;失败仅 eprintln,不 panic)
+/// 设置 Dock 图标(须主线程;失败仅告警,不 panic)
 pub fn set_app_icon_1024() {
     let Some(marker) = MainThreadMarker::new() else {
-        eprintln!("[icon] 非主线程,跳过 Dock 图标");
+        debug!("[icon] 非主线程,跳过 Dock 图标");
         return;
     };
     let Some(layers) = extract_layers(LOGO_SVG) else {
-        eprintln!("[icon] logo.svg path 图层解析失败,跳过 Dock 图标");
+        warn!("[icon] logo.svg path 图层解析失败,跳过 Dock 图标");
         return;
     };
     let Some((vx, vy, vw, vh)) = extract_viewbox(LOGO_SVG) else {
-        eprintln!("[icon] logo.svg viewBox 解析失败,跳过 Dock 图标");
+        warn!("[icon] logo.svg viewBox 解析失败,跳过 Dock 图标");
         return;
     };
     // covers 用 (x, y, w, h) 原始 viewBox;布局用角点形式 (x, y, x+w, y+h)
@@ -364,11 +365,11 @@ pub fn set_app_icon_1024() {
         .iter()
         .all(|l| viewbox_covers(l.path.bbox, (vx, vy, vw, vh)))
     {
-        eprintln!("[icon] viewBox 未包住流马,跳过 Dock 图标(检查 logo.svg)");
+        warn!("[icon] viewBox 未包住流马,跳过 Dock 图标(检查 logo.svg)");
         return;
     }
     let Some(ns_image) = render(&layers, (vx, vy, vw, vh)) else {
-        eprintln!("[icon] 位图绘制失败,跳过 Dock 图标");
+        warn!("[icon] 位图绘制失败,跳过 Dock 图标");
         return;
     };
     let app = NSApplication::sharedApplication(marker);

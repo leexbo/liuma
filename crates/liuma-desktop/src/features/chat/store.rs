@@ -8,6 +8,7 @@ use crate::features::chat::{NavAnchor, QueuePlacement};
 use gpui_kit::component::input::InputState;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tracing::warn;
 
 use gpui_kit::component::RopeExt;
 use gpui_kit::component::diff::DiffState;
@@ -1615,7 +1616,7 @@ impl AppStore {
             // fail-loud:prompt 被拒(会话 worker 退出等)此前完全静默,
             // UI 只表现为「发送无反应」
             if let Ok(Err(e)) = &rpc {
-                eprintln!("[liuma-desktop] prompt 被拒: {} ({})", e.message, e.code);
+                warn!("[liuma-desktop] prompt 被拒: {} ({})", e.message, e.code);
             }
             match rpc {
                 // 成功:草稿附件已提交,清空(失败保留);空闲文本发送

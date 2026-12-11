@@ -32,6 +32,7 @@ pub fn run(argv: impl Iterator<Item = OsString>) -> i32 {
     match run_inner(argv) {
         Ok(code) => code,
         Err(message) => {
+            // verify-logging: allow: stderr 是与宿主的契约通道(FAIL_PREFIX 由宿主解析)
             eprintln!("{}{message}", crate::contract::FAIL_PREFIX);
             EXIT_RUNNER_FAILURE
         }

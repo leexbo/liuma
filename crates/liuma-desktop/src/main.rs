@@ -25,6 +25,7 @@ mod shell;
 pub(crate) use crate::kits::i18n::backend::{_rust_i18n_t, _rust_i18n_try_translate};
 
 use std::path::PathBuf;
+use tracing::{error, info};
 
 use futures::StreamExt as _;
 use gpui_kit::{AppContext, WindowBounds, WindowOptions, px, size};
@@ -63,6 +64,12 @@ fn home_dir() -> PathBuf {
 }
 
 fn main() {
+    // 日志:stderr + `~/.liuma/logs/liuma-desktop.<日期>`(按日滚动,保留
+    // 7 天)。守卫活到 main 结束——退出前冲刷文件缓冲
+    let log_guard = liuma_logging::init_with_daily_file(
+        liuma_core::registry::default_liuma_root().join("logs"),
+        "liuma-desktop",
+    );
     let args = parse_args();
     // GUI 进程 cwd 不可作工作区默认(Finder/Dock 启动 = `/`):优先
     // 最近注册工作区,首运行回落 home
@@ -80,7 +87,9 @@ fn main() {
     let (bridge, frames_rx) = match HostBridge::new(workspace, args.fake, &api_key) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("宿主装配失败:{e}");
+            error!("宿主装配失败:{e}");
+            // process::exit 不走析构:先冲刷日志再退
+            drop(log_guard);
             std::process::exit(1);
         }
     };
@@ -161,7 +170,7 @@ fn main() {
                 bridge.spawn_on_host(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     let id = host.create_session(None, None, None);
-                    eprintln!("[probe] session {id} prompt");
+                    info!(target: "probe", "[probe] session {id} prompt");
                     let r = host
                         .prompt(
                             &id,
@@ -169,7 +178,7 @@ fn main() {
                             "queue",
                         )
                         .await;
-                    eprintln!("[probe] prompt result: {}", r.is_ok());
+                    info!(target: "probe", "[probe] prompt result: {}", r.is_ok());
                 });
             }
 
@@ -187,7 +196,8 @@ fn main() {
                             .as_str()
                             .unwrap_or_default()
                             .to_string();
-                        eprintln!(
+                        info!(
+                            target: "probe",
                             "[t2] +{}ms {} {}",
                             t0.elapsed().as_millis(),
                             frame.method,
@@ -228,7 +238,7 @@ fn main() {
                             .unwrap_or(0);
                         #[cfg(not(target_os = "macos"))]
                         let rss = 0u64;
-                        eprintln!("[fp] t={}s rss={rss}KB {line}", tick * 5);
+                        info!(target: "probe", "[fp] t={}s rss={rss}KB {line}", tick * 5);
                     }
                 })
                 .detach();

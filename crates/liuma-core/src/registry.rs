@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{debug, error, warn};
 
 pub use liuma_agent_loop::LlmEvent;
 use liuma_agent_loop::{
@@ -896,7 +897,7 @@ pub fn sanitize_workspace_root(ws: PathBuf) -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .unwrap_or_default();
     let home = PathBuf::from(home);
-    eprintln!("workspace 根目录不可用作工作区,回落 {}", home.display());
+    warn!("workspace 根目录不可用作工作区,回落 {}", home.display());
     home
 }
 
@@ -1745,16 +1746,16 @@ impl AppHost {
                     })
                     .unwrap_or_default(),
                 Err(e) => {
-                    eprintln!("[liuma-core] 模型探测解析失败: {e}");
+                    warn!("[liuma-core] 模型探测解析失败: {e}");
                     vec![]
                 }
             },
             Ok(res) => {
-                eprintln!("[liuma-core] 模型探测 HTTP {}", res.status());
+                warn!("[liuma-core] 模型探测 HTTP {}", res.status());
                 vec![]
             }
             Err(e) => {
-                eprintln!("[liuma-core] 模型探测请求失败: {e}");
+                warn!("[liuma-core] 模型探测请求失败: {e}");
                 vec![]
             }
         }
@@ -2522,9 +2523,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             if entry.id == pid {
                 return entry;
             }
-            eprintln!(
-                "[liuma-core] session {id} 路由 provider {pid} 已不在注册表,装配回落工作区默认"
-            );
+            warn!("[liuma-core] session {id} 路由 provider {pid} 已不在注册表,装配回落工作区默认");
         }
         let (ws_root, _) = self.resolve_session(id);
         self.provider_for(&ws_root)
@@ -2550,9 +2549,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             if list.is_empty() || list.iter().any(|x| x == &m) {
                 return m;
             }
-            eprintln!(
-                "[liuma-core] session {id} 遗留覆盖模型 {m} 不在当前 provider 清单,弃用(迁移)"
-            );
+            warn!("[liuma-core] session {id} 遗留覆盖模型 {m} 不在当前 provider 清单,弃用(迁移)");
         }
         if let Some(m) = self.ws_config(&ws_root).model {
             return m; // liuma.toml 显式钉选:文件级意图
@@ -3511,7 +3508,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!(
+                    warn!(
                         "hooks: could not load hook config \"{}\": {e} — no hooks registered (bridge {})",
                         entry.config_path, entry.id
                     );
@@ -3526,7 +3523,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             ) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!(
+                    warn!(
                         "hooks: could not load hook config \"{}\": {e} — no hooks registered (bridge {})",
                         entry.config_path, entry.id
                     );
@@ -3534,7 +3531,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                 }
             };
             for skipped in &parsed.skipped {
-                eprintln!(
+                debug!(
                     "hooks: skipping {} on {} ({})",
                     skipped.reason, skipped.event, entry.id
                 );
@@ -3737,7 +3734,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             })
             .is_ok();
         if !spawned {
-            eprintln!("[liuma-core] 设置监视线程创建失败(拉取式 reload 仍生效)");
+            warn!("[liuma-core] 设置监视线程创建失败(拉取式 reload 仍生效)");
         }
     }
 
@@ -4230,7 +4227,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             .lock_recover()
             .remove(&id.to_string());
         if let Err(e) = &result {
-            eprintln!("[liuma-core] LLM 标题生成失败 {id}: {e}");
+            warn!("[liuma-core] LLM 标题生成失败 {id}: {e}");
         }
         result
     }
@@ -4468,7 +4465,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             Some(w) => match self.workspace_of(w) {
                 Some(_) => format!("{w}/"),
                 None => {
-                    eprintln!("[liuma-core] session.create:未知工作区 {w:?},会话落默认工作区");
+                    warn!("[liuma-core] session.create:未知工作区 {w:?},会话落默认工作区");
                     String::new()
                 }
             },
@@ -5031,7 +5028,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         // 装配(同步;与 liuma chat 同配方;工作区/模型/preset/推理等级覆盖优先)
         let (ws_root, _) = self.resolve_session(id);
         let provider = self.session_provider(id);
-        eprintln!(
+        debug!(
             "[liuma-core] attach {} provider={} model={} effort={:?}",
             id,
             provider.id,
@@ -8624,7 +8621,7 @@ fn durability_sink(backend: liuma_host::JsonlBackend) -> DurabilitySinkFn {
 fn commit_splice(log: &Arc<Mutex<EventLog>>, rec: &SpliceRecord) {
     let ev = EventEnvelope::new("agent/inbox/spliced", now_ms() as i64, rec.payload());
     if let Err(e) = log.lock_recover().append(ev) {
-        eprintln!("[liuma-core] splice 落档失败: {e}");
+        error!("[liuma-core] splice 落档失败: {e}");
     }
 }
 
@@ -9182,7 +9179,7 @@ impl Drop for ApprovalGuard {
 fn splice_event(log: &Arc<Mutex<EventLog>>, ev: EventEnvelope) -> Option<u64> {
     let committed = log.lock_recover().append(ev);
     if let Err(e) = &committed {
-        eprintln!("[liuma-core] 审批事件落档失败: {e}");
+        error!("[liuma-core] 审批事件落档失败: {e}");
     }
     committed.ok()
 }
@@ -10301,7 +10298,7 @@ async fn driver_loop(
         // turn/error 已由引擎落档并经 sink 直播;此处进程日志留痕
         // (此前 `let _` 丢弃——turn 失败完全静默)
         if let Err(e) = &outcome {
-            eprintln!("[liuma-core] turn 失败 {session_id}: {e}");
+            error!("[liuma-core] turn 失败 {session_id}: {e}");
         }
 
         // 4b:LLM 语义标题生成。
@@ -10365,7 +10362,7 @@ async fn driver_loop(
                 .await
                 {
                     Ok(Some(n)) if n > 0 => {
-                        eprintln!(
+                        debug!(
                             "[liuma-core] decision context prune {session_id}: {n} outputs pruned"
                         );
                     }

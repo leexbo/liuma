@@ -17,6 +17,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+# 结构化日志(生产诊断一律发 tracing 事件;不装 subscriber)
+tracing.workspace = true
 
 [lints]
 workspace = true

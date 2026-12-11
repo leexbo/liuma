@@ -66,6 +66,10 @@ notify.workspace = true
 smol.workspace = true
 # 轨迹 Started 时刻/时间线 tooltip 的本地时区格式化
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# 结构化日志(生产诊断一律发 tracing 事件;不装 subscriber)
+tracing.workspace = true
+# 日志装配(stderr + RUST_LOG + 按日滚动文件)
+liuma-logging.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Dock 图标运行时绘制(app_icon.rs);objc2 系与 gpui 同源,纯绑定无 C 交付物

@@ -17,6 +17,7 @@ use gpui_kit::{
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Rgba, SharedString,
     StatefulInteractiveElement, Styled, Window, actions, div, px, relative,
 };
+use tracing::info;
 
 use super::projection::{
     AskPhase, AskRowState, ChatNode, CompactProgress, Deliverable, NavAnchor, NodePart, PlanStatus,
@@ -81,7 +82,8 @@ pub fn render(store: &Entity<AppStore>, window: &mut Window, cx: &mut App) -> im
                 .get(&id)
                 .map(|c| format!("nodes={}", c.nodes.len()))
                 .unwrap_or_else(|| t!("chat.unknown_error").into());
-            eprintln!(
+            info!(
+                target: "probe",
                 "[probe-anchors] sid={id} index={} page [{page}] slots={}",
                 st.chat.anchor_index.len(),
                 st.chat.row_slots.len()

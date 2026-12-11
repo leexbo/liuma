@@ -18,6 +18,7 @@ fn main() {
     #[cfg(not(windows))]
     {
         // 非 Windows 上不存在受限令牌与 Job Object:明确报错而不是假装成功
+        // verify-logging: allow: stderr 是与宿主的契约通道(FAIL_PREFIX 由宿主解析)
         eprintln!(
             "{}this runner only runs on Windows",
             liuma_sandbox_winacl::FAIL_PREFIX

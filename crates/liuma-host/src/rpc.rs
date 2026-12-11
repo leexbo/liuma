@@ -15,6 +15,7 @@
 //! -32603 内部错误。
 
 use std::sync::{Arc, Mutex};
+use tracing::error;
 
 use liuma_agent_loop::{
     CancelToken, LlmTransport, LoopEngine, NoTools, RequestHeader, Summarizer, ToolPort, TurnInputs,
@@ -140,7 +141,7 @@ impl PlanReviewChannel {
             .unwrap_or_else(|p| p.into_inner())
             .append(ev)
         {
-            eprintln!("[liuma-host] plan 事件落档失败: {e}");
+            error!("[liuma-host] plan 事件落档失败: {e}");
         }
     }
 

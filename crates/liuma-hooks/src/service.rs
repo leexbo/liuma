@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::warn;
 
 use liuma_agent_loop::CancelToken;
 use liuma_agent_loop::hooks::{
@@ -277,13 +278,13 @@ impl HookService {
                     .await;
                     // updatedInput / systemMessage:warn + 忽略
                     if out.output.updated_input.is_some() {
-                        eprintln!(
+                        warn!(
                             "hooks: {} {} hook requested updatedInput, which is not yet honored (ignored)",
                             bridge.plugin, point
                         );
                     }
                     if let Some(m) = &out.output.system_message {
-                        eprintln!(
+                        warn!(
                             "hooks: {} {} hook emitted a systemMessage, which is not yet surfaced (ignored): {m}",
                             bridge.plugin, point
                         );

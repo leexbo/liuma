@@ -13,6 +13,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use tracing::info;
 
 use liuma_agent_loop::{LlmEvent, LlmTransport, RequestHeader, TransportError};
 use liuma_session::EventLog;
@@ -125,16 +126,16 @@ impl<T: LlmTransport + Send> LlmTransport for InvariantGate<T> {
         tx: tokio::sync::mpsc::UnboundedSender<LlmEvent>,
     ) -> Result<(), TransportError> {
         if std::env::var_os("LIUMA_PROBE").is_some() {
-            eprintln!("[g1] gate.stream_events 进入");
+            info!(target: "probe", "[g1] gate.stream_events 进入");
         }
         self.verify(header, messages)
             .map_err(|e| TransportError::Other(e.to_string()))?;
         if std::env::var_os("LIUMA_PROBE").is_some() {
-            eprintln!("[g2] gate.verify 通过");
+            info!(target: "probe", "[g2] gate.verify 通过");
         }
         let r = self.inner.stream_events(header, messages, tx).await;
         if std::env::var_os("LIUMA_PROBE").is_some() {
-            eprintln!("[g3] inner 完成: {}", r.is_ok());
+            info!(target: "probe", "[g3] inner 完成: {}", r.is_ok());
         }
         r
     }

@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 use std::time::SystemTime;
+use tracing::warn;
 
 use serde_json::{Value, json};
 
@@ -169,7 +170,7 @@ impl SkillService {
             .map(|text| match parse_skill_source(&text) {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    eprintln!(
+                    warn!(
                         "[liuma-skill] skill file {} ignored: {e}",
                         cand.path.display()
                     );

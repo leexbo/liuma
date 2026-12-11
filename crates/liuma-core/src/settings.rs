@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::warn;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -738,7 +739,7 @@ impl SettingsStore {
                             .unwrap_or(0)
                     ));
                     let _ = std::fs::rename(path, &backup);
-                    eprintln!(
+                    warn!(
                         "[liuma-core] settings.yaml 损坏或版本不符,已旁置 {} 后回落默认",
                         backup.display()
                     );
@@ -747,7 +748,7 @@ impl SettingsStore {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(SettingsFile::default()),
             Err(e) => {
-                eprintln!("[liuma-core] settings.yaml 读取失败({e}),回落默认");
+                warn!("[liuma-core] settings.yaml 读取失败({e}),回落默认");
                 Some(SettingsFile::default())
             }
         }
@@ -774,7 +775,7 @@ impl SettingsStore {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("[liuma-core] settings.yaml 重读失败({e}),保持内存旧值");
+                warn!("[liuma-core] settings.yaml 重读失败({e}),保持内存旧值");
                 return false;
             }
         };
@@ -785,7 +786,7 @@ impl SettingsStore {
                 true
             }
             _ => {
-                eprintln!("[liuma-core] settings.yaml 外部改动解析失败,保持内存旧值");
+                warn!("[liuma-core] settings.yaml 外部改动解析失败,保持内存旧值");
                 false
             }
         }

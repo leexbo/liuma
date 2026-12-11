@@ -24,6 +24,7 @@ use gpui_kit::{
     App, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px,
 };
+use tracing::warn;
 
 use super::projection::relativize;
 use crate::kits::filetype::{class_icon, file_class};
@@ -927,7 +928,7 @@ pub(crate) fn render_diff(
                         let entity = match DiffFile::parse(&patch) {
                             Ok(files) => cx.new(|cx| DiffState::new(files, cx)),
                             Err(err) => {
-                                eprintln!("[diff] patch 解析失败 key={cache_key}: {err}");
+                                warn!("[diff] patch 解析失败 key={cache_key}: {err}");
                                 cx.new(|cx| DiffState::new(Vec::new(), cx))
                             }
                         };

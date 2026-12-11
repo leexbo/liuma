@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::warn;
 
 use futures::channel::mpsc;
 use futures::channel::oneshot;
@@ -95,7 +96,7 @@ impl HostBridge {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             // 丢段:拉当前基线重同步,继续消费
-                            eprintln!("[host-bridge] 帧流滞后,基线重同步");
+                            warn!("[host-bridge] 帧流滞后,基线重同步");
                             let baseline = if host_stream {
                                 resync_host.host_baseline()
                             } else {

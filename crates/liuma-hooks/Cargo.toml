@@ -13,6 +13,8 @@ regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "1", features = ["v7"] }
+# 结构化日志(生产诊断一律发 tracing 事件;不装 subscriber)
+tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -4,6 +4,9 @@
 //! transport 构建、preset 驱动的工具组装、Session(turn 驱动)。
 //! 本文件只做 CLI 解析、终端渲染(REPL/Reporter)与 stdio 网关装配。
 //! 组件回路(Engine → InstancePre → Arena → 组件调用)保留为 version/info 电路。
+//!
+//! verify-logging: allow-file: CLI 终端渲染(REPL / Reporter)的用户可见
+//! 输出,与 stdout 的 `println!` 同性质——不是诊断日志。
 
 use clap::{Args, Parser, Subcommand};
 use liuma_agent_loop::{LlmEvent, ToolPort, ToolSet, TurnOutcome};
@@ -108,6 +111,8 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // 结构化日志走 stderr:stdout 是 REPL 输出与 `serve` 的 JSON-RPC 通道
+    liuma_logging::init();
     let cli = Cli::parse();
     match cli.command {
         None | Some(Commands::Info) => {

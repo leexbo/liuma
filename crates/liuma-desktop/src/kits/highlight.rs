@@ -16,6 +16,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
+use tracing::warn;
 
 use gpui_kit::Rgba;
 use syntect::easy::HighlightLines;
@@ -57,11 +58,11 @@ fn engine() -> &'static Engine {
         // 完整性由测试锁兜底——toml/mermaid 高亮用例失败即资产坏)
         match SyntaxDefinition::load_from_str(TOML_SYNTAX, true, Some("TOML")) {
             Ok(def) => builder.add(def),
-            Err(err) => eprintln!("[liuma-desktop] TOML 语法装载失败,回退纯文本:{err}"),
+            Err(err) => warn!("[liuma-desktop] TOML 语法装载失败,回退纯文本:{err}"),
         }
         match SyntaxDefinition::load_from_str(MERMAID_SYNTAX, true, Some("Mermaid")) {
             Ok(def) => builder.add(def),
-            Err(err) => eprintln!("[liuma-desktop] Mermaid 语法装载失败,回退纯文本:{err}"),
+            Err(err) => warn!("[liuma-desktop] Mermaid 语法装载失败,回退纯文本:{err}"),
         }
         Engine {
             set: builder.build(),

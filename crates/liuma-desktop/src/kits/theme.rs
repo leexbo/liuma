@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
+use tracing::{error, info, warn};
 
 use gpui_kit::base::input::CursorBlink;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry};
@@ -250,7 +251,7 @@ pub fn load_builtin_themes(cx: &mut App) {
     let reg = ThemeRegistry::global_mut(cx);
     for (_, json) in BUILTIN_THEMES {
         if let Err(err) = reg.load_themes_from_str(json) {
-            eprintln!("[theme] 内置主题解析失败: {err}");
+            error!("[theme] 内置主题解析失败: {err}");
         }
     }
 }
@@ -291,7 +292,7 @@ pub(crate) fn load_user_themes_from(dir: &std::path::Path, cx: &mut App) -> usiz
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) => {
-            eprintln!("[theme] 用户主题目录读取失败 {}: {err}", dir.display());
+            warn!("[theme] 用户主题目录读取失败 {}: {err}", dir.display());
             return 0;
         }
     };
@@ -314,15 +315,15 @@ pub(crate) fn load_user_themes_from(dir: &std::path::Path, cx: &mut App) -> usiz
                         }
                     }
                     Err(err) => {
-                        eprintln!("[theme] 忽略非法用户主题 {}: {err}", path.display());
+                        warn!("[theme] 忽略非法用户主题 {}: {err}", path.display());
                         continue;
                     }
                 }
                 if let Err(err) = reg.load_themes_from_str(&text) {
-                    eprintln!("[theme] 忽略非法用户主题 {}: {err}", path.display());
+                    warn!("[theme] 忽略非法用户主题 {}: {err}", path.display());
                 }
             }
-            Err(err) => eprintln!("[theme] 用户主题读取失败 {}: {err}", path.display()),
+            Err(err) => warn!("[theme] 用户主题读取失败 {}: {err}", path.display()),
         }
     }
     *lock(&USER_LIVE) = live;
@@ -363,12 +364,12 @@ pub fn themes_sig(cx: &App) -> u64 {
 pub fn init_user_themes(cx: &mut App) {
     let dir = user_themes_dir();
     if let Err(err) = std::fs::create_dir_all(&dir) {
-        eprintln!("[theme] 用户主题目录创建失败 {}: {err}", dir.display());
+        warn!("[theme] 用户主题目录创建失败 {}: {err}", dir.display());
         return;
     }
     let added = load_user_themes_from(&dir, cx);
     if added > 0 {
-        eprintln!("[theme] 自 {:#} 装入 {added} 套用户主题", dir.display());
+        info!("[theme] 自 {:#} 装入 {added} 套用户主题", dir.display());
     }
     watch_user_themes(dir, cx);
 }
@@ -382,14 +383,14 @@ fn watch_user_themes(dir: std::path::PathBuf, cx: &mut App) {
             let _ = tx.send_blocking(());
         }
     }) else {
-        eprintln!("[theme] 文件监听器创建失败,用户主题改动需重启生效");
+        warn!("[theme] 文件监听器创建失败,用户主题改动需重启生效");
         return;
     };
     // watcher 移入任务常驻(函数返回不 drop,监听才持续)
     cx.spawn(async move |cx| {
         use notify::Watcher as _;
         if let Err(err) = watcher.watch(&dir, notify::RecursiveMode::Recursive) {
-            eprintln!("[theme] 用户主题目录监听失败({err}),改动需重启生效");
+            warn!("[theme] 用户主题目录监听失败({err}),改动需重启生效");
             return;
         }
         loop {

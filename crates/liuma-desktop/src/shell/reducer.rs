@@ -2,6 +2,7 @@
 //! 单测只喂帧断言状态与效果,不碰 GPUI。
 
 use std::collections::HashMap;
+use tracing::{debug, warn};
 
 use liuma_core::proto::{
     DescribeValue, HostSessionStatus, ProjectionFrame, Question, QuestionRequestedFrame,
@@ -250,13 +251,13 @@ pub fn apply_frame(state: &mut StoreState, frame: ServerRequest) -> Vec<Effect> 
         "question/requested" => {
             let Ok(f) = serde_json::from_value::<QuestionRequestedFrame>(frame.payload.clone())
             else {
-                eprintln!(
+                warn!(
                     "[q] question/requested 解析失败: {}",
                     &frame.payload.to_string()[..frame.payload.to_string().len().min(300)]
                 );
                 return vec![];
             };
-            eprintln!(
+            debug!(
                 "[q] question/requested 就位 session={} questions={}",
                 f.session_id,
                 f.questions.len()

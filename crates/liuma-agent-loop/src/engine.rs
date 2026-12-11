@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use tracing::{error, warn};
 
 use crate::cancel::CancelToken;
 use crate::runtime_context::{ContextSection, RuntimeContextProjection};
@@ -2055,7 +2056,7 @@ impl LoopEngine {
                     // fail-open:裁定失败照常折叠(收据由裁定方自行落
                     // answered{ok:false});FoldOutcome 不受影响
                     Err(e) => {
-                        eprintln!("[liuma-agent-loop] 折叠价值裁定失败,照常折叠:{e}");
+                        warn!("[liuma-agent-loop] 折叠价值裁定失败,照常折叠:{e}");
                     }
                 }
             }
@@ -2105,7 +2106,7 @@ impl LoopEngine {
                 sink,
             ) {
                 // 回调不能上抛:后续落档失败会走 ? 传播,此处留痕即可
-                eprintln!("[liuma-agent-loop] 压缩进度落档失败: {e}");
+                error!("[liuma-agent-loop] 压缩进度落档失败: {e}");
             }
         };
         let summary = match transport
@@ -2128,13 +2129,13 @@ impl LoopEngine {
                     ),
                     sink,
                 ) {
-                    eprintln!("[liuma-agent-loop] 压缩终局落档失败: {ce}");
+                    error!("[liuma-agent-loop] 压缩终局落档失败: {ce}");
                 }
                 // 自动折叠失败(超时/拒绝):跳过折叠,历史保持完整,本次
                 // turn 不受阻(不落 compaction/summary → 后续可见面与日志
                 // 一致,不变式保持);手动失败上抛给调用方处置
                 if threshold.is_some() {
-                    eprintln!("[liuma-agent-loop] 历史折叠失败,跳过: {e}");
+                    error!("[liuma-agent-loop] 历史折叠失败,跳过: {e}");
                     return Ok(FoldOutcome::Skipped);
                 }
                 return Err(LoopError::Log(format!("压缩失败:{e}")));

@@ -33,6 +33,8 @@ tokio.workspace = true
 turso.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
+# 结构化日志(生产诊断一律发 tracing 事件;不装 subscriber)
+tracing.workspace = true
 
 [dev-dependencies]
 liuma-agent-loop.workspace = true

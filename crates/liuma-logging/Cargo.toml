@@ -1,0 +1,17 @@
+[package]
+name = "liuma-logging"
+description = "结构化日志装配(二进制入口):stderr + RUST_LOG,可加按日滚动文件"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true

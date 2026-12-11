@@ -28,6 +28,7 @@ use gpui_kit::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     StyleRefinement, Styled, Window, div, px,
 };
+use tracing::debug;
 
 use crate::kits::i18n::t;
 use crate::kits::icons::fixed;
@@ -47,7 +48,7 @@ pub fn render(
     }
     let current = store.read(cx).state.current_id.clone()?;
     if ask.session_id != current {
-        eprintln!(
+        debug!(
             "[q] 问答卡跳过:帧 session={} != 当前 {}",
             ask.session_id, current
         );

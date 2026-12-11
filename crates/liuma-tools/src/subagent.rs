@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 use liuma_agent_loop::{
     CancelToken, LlmEvent, LlmTransport, LoopEngine, LoopError, RequestHeader, SteerInput,
@@ -460,7 +461,7 @@ async fn prepare_child_parts(
         if broken {
             // 接手即治愈:文件重写为最长连续前缀——接手点是单写者,
             // 重写安全;损伤尾段(旧版本重复块遗留)自此收敛
-            eprintln!(
+            warn!(
                 "[subagent] 日志含损伤,按最长连续前缀治愈: {}",
                 handle.session_path.display()
             );

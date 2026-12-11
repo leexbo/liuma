@@ -8,7 +8,8 @@
 1. 生产代码区 **CJK 文案零容忍** —— 代码内联中文文案(注释/文档不扫,
    中文注释是仓库惯例;测试代码豁免——`_tests.rs`、`tests/` 目录、
    out-of-line 测试模块(`<模块>/tests.rs`、`#[cfg(test)] mod x;`
-   引入的目录)与行内 `#[cfg(test)]` 区段)。
+   引入的目录)与行内 `#[cfg(test)]` 区段;开发者面的诊断宏
+   (`eprintln!`、断言、`expect`、结构化日志的 `warn!` 一族)亦豁免)。
 2. 生产代码区 **ASCII UI 文案零容忍** —— 豁免面是本文件的 `EXEMPT_CALLS` /
    `EXEMPT_TEXT` 显式清单(element id / debug selector、wire-JSON 键、
    宿主数据匹配串、字体族、路径片段、技术标识与文件类型徽章……)。
@@ -110,6 +111,10 @@ DEV_MACROS = {
     "anyhow",
 }
 DEV_METHODS = {"expect"}
+# 结构化日志宏:诊断文案同样不进 UI。**只认宏形态**(`warn!(…)`,含
+# `tracing::warn!` 路径形态)——同名的普通方法(`toast.error("…")` 之类)
+# 传的可能是界面文案,不得因这份清单而漏检
+DEV_TRACE_MACROS = {"trace", "debug", "info", "warn", "error"}
 
 # 规则 2 豁免:这些调用位的字符串常量不是界面文案(标识/协议/宿主数据)
 EXEMPT_CALLS = {
@@ -320,7 +325,10 @@ class RsScan:
                 start_line = line
                 content, i, line = _read_string(text, i, line)
                 in_test = self.whole_test or bool(test_scopes)
-                in_dev = any(m in DEV_MACROS or m in DEV_METHODS for m, _ in dev_stack)
+                in_dev = any(
+                    m in DEV_MACROS or m in DEV_METHODS or m in DEV_TRACE_MACROS
+                    for m, _ in dev_stack
+                )
                 self.strings.append((start_line, content, in_dev))
                 if not in_test:
                     if (not in_dev and content not in EXEMPT_CJK_TEXT
@@ -342,7 +350,14 @@ class RsScan:
                 depth += 1
                 if last_ident and ch in "([":
                     calls.append((last_ident, depth))
+                # 开发者面的进入形态:诊断宏 / 断言 / expect 方法认 `!` 与 `.`
+                # 两种;结构化日志宏只认 `!`(同名方法不豁免)
+                dev_openers = ""
                 if last_ident in DEV_MACROS or last_ident in DEV_METHODS:
+                    dev_openers = "!."
+                elif last_ident in DEV_TRACE_MACROS:
+                    dev_openers = "!"
+                if dev_openers:
                     j = i - 1
                     while j >= 0 and text[j] in " \t":
                         j -= 1
@@ -351,7 +366,7 @@ class RsScan:
                             j -= 1
                         while j >= 0 and text[j] in " \t":
                             j -= 1
-                    if j >= 0 and text[j] in "!.":
+                    if j >= 0 and text[j] in dev_openers:
                         dev_stack.append((last_ident, depth))
                 last_ident = ""
                 bang = False
@@ -704,6 +719,15 @@ SELFTEST_FILES = {
     "crates/liuma-desktop/src/features/loose/tests.rs": (
         'fn t() { let _ = "裸模块里的中文"; let _ = "Loose module text"; }\n'
     ),
+    # 结构化日志宏是开发者面(与 eprintln! 同):宏形态里的中英文诊断文案
+    # 都豁免;同名**方法**传的仍按界面文案查
+    "crates/liuma-desktop/src/logging.rs": (
+        'fn f() {\n'
+        '    tracing::warn!("[theme] 内置主题解析失败: {err}");\n'
+        '    info!(target: "probe", "[t2] +{}ms frame", 1);\n'
+        '    toast.error("Saved for later");\n'
+        '}\n'
+    ),
     # 规则 2 正例:带 #(){} 的 chrome(放宽 CHROME_SHAPE 后必须仍被抓住)
     "crates/liuma-desktop/src/hash_chrome.rs": (
         'fn f() { div().child("Block #1 text").child("Step 2 (x)"); }\n'
@@ -765,6 +789,9 @@ def self_test(tmp_root: Path) -> list:
     expect("规则5 占位实参不符", "实参 ['x'] != 模板占位 ['y']")
     expect("规则5 两档占位不一致", "键 `a.b` zh-CN/en 占位不一致")
     expect("规则2 英文 chrome 零容忍", "英文 UI 文案")
+    expect_absent("规则1 豁免 tracing 宏", "logging.rs:2 代码内联中文文案")
+    expect_absent("规则2 豁免 tracing 宏", 'logging.rs:3 英文文案候选')
+    expect("规则2 同名方法不豁免", "logging.rs: 1 处英文 UI 文案")
     if not ascii_by_file:
         failures.append("夹具漏报:规则 2 未产出任何候选(扫描面失效)")
     return failures

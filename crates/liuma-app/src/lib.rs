@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 use anyhow::{Context, Result};
 use liuma_agent_loop::{
@@ -426,7 +427,7 @@ impl Resolved {
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
-            eprintln!("workspace 根目录不可用作工作区,回落 {}", home.display());
+            warn!("workspace 根目录不可用作工作区,回落 {}", home.display());
             home
         } else {
             workspace

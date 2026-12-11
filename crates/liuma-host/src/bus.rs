@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use tracing::warn;
 
 use serde_json::Value;
 use thiserror::Error;
@@ -211,7 +212,7 @@ impl EventBus {
                 Ok(ListenerResult::Continue) => {}
                 Err(e) => {
                     // listener 级包含:记录并继续(失败不阻断链)
-                    eprintln!("serial listener error (contained): {e}");
+                    warn!("serial listener error (contained): {e}");
                 }
             }
         }

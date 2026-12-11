@@ -16,6 +16,8 @@ base64.workspace = true
 liuma-agent-loop.workspace = true
 liuma-attachment.workspace = true
 liuma-session.workspace = true
+# 结构化日志(生产诊断一律发 tracing 事件;不装 subscriber)
+tracing.workspace = true
 
 [package.metadata.notes]
 

@@ -5550,6 +5550,7 @@ dependencies = [
  "liuma-app",
  "liuma-host",
  "liuma-llm",
+ "liuma-logging",
  "liuma-plan",
  "liuma-prompt",
  "liuma-session",
@@ -5569,6 +5570,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -5591,6 +5593,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]
@@ -5640,6 +5643,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
  "yaml_serde",
  "zip",
@@ -5676,6 +5680,7 @@ dependencies = [
  "liuma-core",
  "liuma-host",
  "liuma-llm",
+ "liuma-logging",
  "liuma-sandbox",
  "merman",
  "notify",
@@ -5692,6 +5697,7 @@ dependencies = [
  "smol",
  "syntect",
  "tokio",
+ "tracing",
  "usvg",
 ]
 
@@ -5714,6 +5720,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -5736,6 +5743,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.1+spec-1.1.0",
+ "tracing",
  "turso",
  "wasmtime",
  "wasmtime-wasi",
@@ -5760,6 +5768,16 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "liuma-logging"
+version = "0.5.0"
+dependencies = [
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5777,6 +5795,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5839,6 +5858,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tokio",
+ "tracing",
  "yaml_serde",
 ]
 
@@ -5857,6 +5877,7 @@ dependencies = [
  "liuma-session",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

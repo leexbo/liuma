@@ -4,6 +4,7 @@
 //! 调用跨功能互作(open_session/open_panel_tab 触 refresh_trajectory)。
 
 use std::collections::HashSet;
+use tracing::warn;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{Context, Entity};
@@ -389,7 +390,7 @@ impl AppStore {
                     Ok(p) => p,
                     Err(e) => {
                         s.trajectory.trajectory.loading = false;
-                        eprintln!("[liuma-desktop] 轨迹拉取失败:{}", e.message);
+                        warn!("[liuma-desktop] 轨迹拉取失败:{}", e.message);
                         cx.notify();
                         return;
                     }
