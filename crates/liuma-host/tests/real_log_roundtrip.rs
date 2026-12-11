@@ -1,18 +1,17 @@
-//! 真实大会话日志的无损打包差分(env 门控,默认跳过):
+//! 真实大会话日志的无损打包差分(feature `real-log` 门控,默认不编译):
 //! 逐条 append(打包落盘)→ `load_jsonl` 读回 → 与源日志逐事件相等;
 //! 并报告物理行数缩减。跑法:
 //!   LIUMA_REAL_LOG=<session.jsonl 路径> \
-//!   cargo test -p liuma-host --test real_log_roundtrip -- --nocapture
+//!   cargo test -p liuma-host --features real-log --test real_log_roundtrip -- --nocapture
+#![cfg(feature = "real-log")]
 
 use liuma_host::{JsonlBackend, persistence::jsonl::load_jsonl};
 use liuma_session::EventLog;
 
 #[test]
 fn real_log_packed_roundtrip() {
-    let Ok(src_path) = std::env::var("LIUMA_REAL_LOG") else {
-        eprintln!("[rt] 跳过(未设 LIUMA_REAL_LOG)");
-        return;
-    };
+    let src_path = std::env::var("LIUMA_REAL_LOG")
+        .unwrap_or_else(|_| panic!("本测试需要 LIUMA_REAL_LOG 指向本地 session.jsonl"));
     let text = std::fs::read_to_string(&src_path).expect("读源日志");
     let mut src = EventLog::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {

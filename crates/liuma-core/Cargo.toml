@@ -12,6 +12,12 @@ workspace = true
 [lib]
 crate-type = ["rlib"]
 
+# 按需开启的测试与测量(需要本地真实会话日志;默认不编译也不运行——
+# AGENTS.md §2:不得「探测不到就 return」静默跳过)。`just verify` 的 clippy
+# 步骤会把它们编译并 lint
+[features]
+real-log = []
+
 [dependencies]
 base64.workspace = true
 anyhow.workspace = true

@@ -18347,16 +18347,17 @@ for line in sys.stdin:
         assert!(host.fork_session(&id, None).is_ok());
     }
 
-    /// 冷启动端到端计时(性能基线,真实大日志缺席即跳过):
+    /// 冷启动端到端计时(性能基线;feature `real-log` 门控,真实大日志路径由
+    /// `LIUMA_REAL_LOG` 给出,未设即失败):
     /// AppHost 装配后首次 history = attach(load_log 全档解析)+
     /// 全量翻译折叠,即桌面打开大会话的宿主侧盲区总量;温热复访
     /// (日志常驻)为对照。load_log 单遍直解改造(B)的端到端验收口
+    #[cfg(feature = "real-log")]
     #[tokio::test]
     async fn cold_open_e2e_timing() {
-        const REAL_LOG: &str = "/Users/leexbo/.liuma/--Volumes-DATA-projects-liuma--/s-367e20369b584ddebffbc0b9d04501da/session.jsonl";
-        if !Path::new(REAL_LOG).exists() {
-            return;
-        }
+        let real_log = std::env::var("LIUMA_REAL_LOG")
+            .unwrap_or_else(|_| panic!("本测量需要 LIUMA_REAL_LOG 指向本地 session.jsonl"));
+        let real_log = real_log.as_str();
         let dir =
             std::env::temp_dir().join(format!("liuma-core-timing-{}", Uuid::new_v4().simple()));
         let sroot =
@@ -18369,7 +18370,7 @@ for line in sys.stdin:
             .find(|e| e.path().is_dir())
             .map(|e| e.path())
             .unwrap();
-        std::fs::copy(REAL_LOG, proj_dir.join(&id).join("session.jsonl")).unwrap();
+        std::fs::copy(real_log, proj_dir.join(&id).join("session.jsonl")).unwrap();
 
         let t = std::time::Instant::now();
         let page = host.history(&id, None, usize::MAX).await.unwrap();

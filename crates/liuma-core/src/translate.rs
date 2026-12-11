@@ -1341,20 +1341,21 @@ mod tests {
         assert!(next.data.get("usage").is_none());
     }
 
-    /// 冷启动计时分解(性能基线,真实大日志缺席即跳过):
+    /// 冷启动计时分解(性能基线;feature `real-log` 门控,真实大日志路径由
+    /// `LIUMA_REAL_LOG` 给出,未设即失败):
     /// read → Value 解析 → decode_envelope → append → load_log 总账
     /// → page_cut+translate_window 全量,附单遍直解与序列化对照组。
     /// load_log 单遍直解改造(B)的前后对照就以此为本底数字
+    #[cfg(feature = "real-log")]
     #[test]
     fn cold_open_timing_breakdown() {
-        const REAL_LOG: &str = "/Users/leexbo/.liuma/--Volumes-DATA-projects-liuma--/s-367e20369b584ddebffbc0b9d04501da/session.jsonl";
-        if !std::path::Path::new(REAL_LOG).exists() {
-            return;
-        }
+        let real_log = std::env::var("LIUMA_REAL_LOG")
+            .unwrap_or_else(|_| panic!("本测量需要 LIUMA_REAL_LOG 指向本地 session.jsonl"));
+        let real_log = real_log.as_str();
         use std::time::Instant;
 
         let t = Instant::now();
-        let text = std::fs::read_to_string(REAL_LOG).unwrap();
+        let text = std::fs::read_to_string(real_log).unwrap();
         let read = t.elapsed();
 
         let t = Instant::now();
@@ -1380,7 +1381,7 @@ mod tests {
         let append = t.elapsed();
 
         let t = Instant::now();
-        let log2 = liuma_app::load_log(REAL_LOG).unwrap();
+        let log2 = liuma_app::load_log(real_log).unwrap();
         let load_log_total = t.elapsed();
 
         let slice: Vec<EventEnvelope> = log2.iter().collect();

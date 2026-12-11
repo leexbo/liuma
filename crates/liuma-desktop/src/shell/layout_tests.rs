@@ -19,20 +19,18 @@ fn big_md(prefix: &str) -> String {
     )
 }
 
-/// TextView **绘制路径** churn 复现(env 门控,默认跳过):真机 release
-/// 从头滚到尾 RSS 单调涨到 700MB,而纯状态建/毁是平的(markdown_tv 的
-/// tv_churn 实验)——嫌疑在布局/整形/绘制层的缓存。本实验开一个真实
-/// 窗口,每轮换一段全新 markdown 并 refresh(等价滚动途经不同行),
-/// 采 RSS 曲线:线性涨 = 框架绘制层泄漏;平 = 列表/应用层。
-/// 跑法:
-///   LIUMA_TV_CHURN=1 cargo test -p liuma-desktop --release tv_paint_churn -- --nocapture
+/// TextView **绘制路径** churn 复现(feature `rss-probe` 门控,默认不编译):
+/// 真机 release 从头滚到尾 RSS 单调涨到 700MB,而纯状态建/毁是平的
+/// (markdown_tv 的 tv_churn 实验)——嫌疑在布局/整形/绘制层的缓存。本实验
+/// 开一个真实窗口,每轮换一段全新 markdown 并 refresh(等价滚动途经不同
+/// 行),采 RSS 曲线:线性涨 = 框架绘制层泄漏;平 = 列表/应用层。
+/// 诊断实验,只打印不断言。跑法:
+///   cargo test -p liuma-desktop --release --features rss-probe \
+///     tv_paint_churn -- --nocapture
+#[cfg(feature = "rss-probe")]
 #[gpui_kit::test]
 fn tv_paint_churn_rss_curve(cx: &mut TestAppContext) {
     use gpui_kit::component::text::{TextView, TextViewState};
-    if std::env::var("LIUMA_TV_CHURN").is_err() {
-        eprintln!("[pc] 跳过(未设 LIUMA_TV_CHURN)");
-        return;
-    }
     cx.update(|app| {
         gpui_kit::component::init(app);
         theme::init(app);
@@ -899,14 +897,12 @@ fn send_roundtrip(
     let key = if fake {
         String::new()
     } else {
-        // 真实模式用例依赖环境变量 DEEPSEEK_API_KEY(缺席则跳过)
-        match std::env::var("DEEPSEEK_API_KEY") {
-            Ok(v) if !v.is_empty() => v,
-            _ => {
-                eprintln!("[skip] 真实模式 send_roundtrip 需要 DEEPSEEK_API_KEY");
-                return;
-            }
-        }
+        // 真实模式用例(仅 feature `real-llm` 下编译)依赖环境变量
+        // DEEPSEEK_API_KEY;缺席即失败,不静默跳过
+        std::env::var("DEEPSEEK_API_KEY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| panic!("真实模式用例需要 DEEPSEEK_API_KEY"))
     };
     let root = std::env::temp_dir().join(format!(
         "liuma-desktop-send-{}-{}-{}",
@@ -10300,11 +10296,11 @@ fn message_copy_to_clipboard(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// 真实 provider 全链路(发送 → LLM → 流式回流)。显式运行:
-/// `cargo test -p liuma-desktop -- --ignored composer_real_roundtrip`
-/// (消耗一次极短对话的 API 额度)
+/// 真实 provider 全链路(发送 → LLM → 流式回流)。feature `real-llm` 门控
+/// (消耗一次极短对话的 API 额度,默认不编译)。跑法:
+/// `cargo test -p liuma-desktop --features real-llm composer_real_roundtrip`
+#[cfg(feature = "real-llm")]
 #[gpui_kit::test]
-#[ignore = "真实 LLM 调用,显式 --ignored 运行"]
 fn composer_real_roundtrip(cx: &mut TestAppContext) {
     send_roundtrip(cx, false, "只回复两个字:收到", None);
 }
@@ -10432,17 +10428,16 @@ fn streaming_frames_render_incrementally(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// 带长历史的既有会话续发(复现「能发不能收」现场):
-/// `LIUMA_DESKTOP_TEST_SEED=<session.jsonl 路径> cargo test -p liuma-desktop -- \
-///   --ignored composer_seeded_history_roundtrip`
-/// 未设 env 时跳过(种子是用户本地数据,不入仓)。
+/// 带长历史的既有会话续发(复现「能发不能收」现场)。feature `real-llm`
+/// 门控;种子是用户本地数据,不入仓,路径由环境变量给出:
+/// `LIUMA_DESKTOP_TEST_SEED=<session.jsonl 路径> cargo test -p liuma-desktop \
+///   --features real-llm composer_seeded_history_roundtrip`
+/// 变量未设即失败(不静默跳过)
+#[cfg(feature = "real-llm")]
 #[gpui_kit::test]
-#[ignore = "真实 LLM 调用 + 本地种子日志,显式运行"]
 fn composer_seeded_history_roundtrip(cx: &mut TestAppContext) {
-    let Some(seed) = std::env::var_os("LIUMA_DESKTOP_TEST_SEED") else {
-        eprintln!("[skip] 未设 LIUMA_DESKTOP_TEST_SEED");
-        return;
-    };
+    let seed = std::env::var_os("LIUMA_DESKTOP_TEST_SEED")
+        .unwrap_or_else(|| panic!("本测试需要 LIUMA_DESKTOP_TEST_SEED 指向本地 session.jsonl"));
     send_roundtrip(
         cx,
         false,
@@ -14772,15 +14767,17 @@ fn row_slots_sig_skips_text_only_rebuild(cx: &mut TestAppContext) {
 /// 加载 + 虚拟滚动架构):打开即整段投影(无分页)→ 当前轮标记绘制
 /// (「不亮」回归)→ 点击任意远端锚点**直达**(无翻页)→ 滚动条比例
 /// 域连续(thumb 位置 = 顶行序号/总条数,与测高解耦,「到顶跳中间/
-/// 忽长忽短」回归)
+/// 忽长忽短」回归)。feature `real-log` 门控:种子是用户本地数据,不入仓,
+/// 路径由 `LIUMA_REAL_LOG` 给出(未设即失败)。跑法:
+/// `LIUMA_REAL_LOG=<session.jsonl> cargo test -p liuma-desktop \
+///   --features real-log real_log_full_load`
+#[cfg(feature = "real-log")]
 #[gpui_kit::test]
 fn real_log_full_load_direct_anchor_and_stable_scrollbar(cx: &mut TestAppContext) {
     use gpui_kit::component::scroll::ScrollbarHandle as _;
-    const REAL_LOG: &str = "/Users/leexbo/.liuma/--Volumes-DATA-projects-liuma--/s-367e20369b584ddebffbc0b9d04501da/session.jsonl";
-    if !std::path::Path::new(REAL_LOG).exists() {
-        eprintln!("[skip] 真实日志不在场({REAL_LOG})");
-        return;
-    }
+    let real_log = std::env::var("LIUMA_REAL_LOG")
+        .unwrap_or_else(|_| panic!("本测试需要 LIUMA_REAL_LOG 指向本地 session.jsonl"));
+    let real_log = real_log.as_str();
     cx.update(|app| {
         gpui_kit::component::init(app);
         theme::init(app);
@@ -14797,7 +14794,7 @@ fn real_log_full_load_direct_anchor_and_stable_scrollbar(cx: &mut TestAppContext
         .find(|e| e.path().is_dir())
         .map(|e| e.path())
         .expect("项目目录存在");
-    std::fs::copy(REAL_LOG, proj_dir.join(&sid).join("session.jsonl")).expect("真实日志拷贝失败");
+    std::fs::copy(real_log, proj_dir.join(&sid).join("session.jsonl")).expect("真实日志拷贝失败");
 
     chat::chat_pane::nav_marker_reset();
     let store_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<Entity<AppStore>>));

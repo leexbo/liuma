@@ -10,6 +10,21 @@ publish = false
 name = "liuma-desktop"
 path = "src/main.rs"
 
+# 按需开启的测试与探针,默认不编译也不运行(AGENTS.md §2:不得用 #[ignore]
+# 或「探测不到就 return」静默跳过)。`just verify` 的 clippy 步骤会把它们
+# 全部编译并 lint,放在 feature 后面不会腐坏
+[features]
+# 真实 LLM 往返测试(消耗 API 额度):
+#   cargo test -p liuma-desktop --features real-llm composer_real_roundtrip
+real-llm = []
+# TextView RSS 曲线探针(诊断实验,只打印不断言):
+#   cargo test -p liuma-desktop --release --features rss-probe tv_ -- --nocapture
+rss-probe = []
+# 以本地真实会话日志为种子的回归:
+#   LIUMA_REAL_LOG=<session.jsonl> cargo test -p liuma-desktop \
+#     --features real-log real_log_full_load
+real-log = []
+
 [dependencies]
 image.workspace = true
 base64.workspace = true

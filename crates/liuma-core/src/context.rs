@@ -403,16 +403,13 @@ mod tests {
         }
     }
 
-    /// 等价锁(真实样本,env 门控):整段日志喂入后与全量扫相等
+    /// 等价锁(真实样本,feature `real-log` 门控):整段日志喂入后与全量扫相等。
+    /// 样本路径由 `LIUMA_REAL_LOG` 给出(本地数据,不入仓;未设即失败)
+    #[cfg(feature = "real-log")]
     #[test]
     fn breakdown_acc_matches_full_scan_on_real_log() {
-        let path = std::env::var("LIUMA_REAL_LOG").unwrap_or_else(|_| {
-            "/Users/leexbo/.liuma/--Volumes-DATA-projects-liuma--/s-4ffe75f20bc846ffbaf4243667d53e8e/session.jsonl".into()
-        });
-        if !std::path::Path::new(&path).exists() {
-            eprintln!("[ctx] 跳过(样本不存在:{path})");
-            return;
-        }
+        let path = std::env::var("LIUMA_REAL_LOG")
+            .unwrap_or_else(|_| panic!("本测试需要 LIUMA_REAL_LOG 指向本地 session.jsonl"));
         let log = liuma_app::load_log(&path).expect("load");
         let mut acc = BreakdownAcc::default();
         for e in log.iter() {

@@ -1,8 +1,9 @@
-//! 批 4 验收测量(env 门控,默认跳过):EventLog 打包双表示的堆常驻,
-//! 连同两个对照——逐条信封镜像(批 4 之前的表示)与存储打包行。
+//! 批 4 验收测量(feature `real-log` 门控,默认不编译):EventLog 打包双表示
+//! 的堆常驻,连同两个对照——逐条信封镜像(批 4 之前的表示)与存储打包行。
 //! 跑法:
 //!   LIUMA_MEASURE_LOG=<session.jsonl> \
-//!   cargo test -p liuma-app --test packed_residency -- --nocapture
+//!   cargo test -p liuma-app --features real-log --test packed_residency -- --nocapture
+#![cfg(feature = "real-log")]
 
 use liuma_session::EventLog;
 use liuma_session::chunk_rows;
@@ -51,10 +52,8 @@ static A: Counting = Counting;
 
 #[test]
 fn packed_residency() {
-    let Ok(path) = std::env::var("LIUMA_MEASURE_LOG") else {
-        eprintln!("[pm] 跳过(未设 LIUMA_MEASURE_LOG)");
-        return;
-    };
+    let path = std::env::var("LIUMA_MEASURE_LOG")
+        .unwrap_or_else(|_| panic!("本测量需要 LIUMA_MEASURE_LOG 指向本地 session.jsonl"));
     let text = std::fs::read_to_string(&path).expect("读日志");
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     // 基线在日志文本之后:文件缓冲不计入任何一段

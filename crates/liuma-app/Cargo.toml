@@ -8,6 +8,14 @@ rust-version.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+# 按需开启的测量(需要本地真实会话日志;默认不编译也不运行——AGENTS.md
+# §2:不得「探测不到就 return」静默跳过)。`just verify` 的 clippy 步骤会把
+# 它们编译并 lint。跑法:
+#   LIUMA_MEASURE_LOG=<session.jsonl> cargo test -p liuma-app \
+#     --features real-log --test packed_residency -- --nocapture
+[features]
+real-log = []
+
 [dependencies]
 anyhow.workspace = true
 liuma-agent-loop.workspace = true

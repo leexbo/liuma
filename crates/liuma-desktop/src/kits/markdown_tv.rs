@@ -771,18 +771,16 @@ mod registry_tests {
         });
     }
 
-    /// TextView 创建/销毁 churn 复现(env 门控,默认跳过):滚动全程
-    /// ~1700 个 TextView 建了又逐出,RSS 单调涨(真机 release 实测滚到
-    /// 头 700MB)。本实验不经列表,直接隔离 TextViewState::markdown
+    /// TextView 创建/销毁 churn 复现(feature `rss-probe` 门控,默认不编译):
+    /// 滚动全程 ~1700 个 TextView 建了又逐出,RSS 单调涨(真机 release
+    /// 实测滚到头 700MB)。本实验不经列表,直接隔离 TextViewState::markdown
     /// 的建/毁循环——若 RSS 仍线性涨,泄漏在 merman/gpui 文本层;
-    /// 平了则在列表/渲染层。跑法:
-    ///   LIUMA_TV_CHURN=1 cargo test -p liuma-desktop --release tv_churn -- --nocapture
+    /// 平了则在列表/渲染层。诊断实验,只打印不断言。跑法:
+    ///   cargo test -p liuma-desktop --release --features rss-probe \
+    ///     tv_churn -- --nocapture
+    #[cfg(feature = "rss-probe")]
     #[gpui_kit::test]
     fn tv_churn_rss_curve(cx: &mut TestAppContext) {
-        if std::env::var("LIUMA_TV_CHURN").is_err() {
-            eprintln!("[tc] 跳过(未设 LIUMA_TV_CHURN)");
-            return;
-        }
         init(cx);
         #[cfg(target_os = "macos")]
         fn rss_mb() -> f64 {

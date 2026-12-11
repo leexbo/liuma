@@ -9,6 +9,11 @@
 # `python3` 会落到 Store 别名);Unix 反之
 python := if os() == "windows" { "python" } else { "python3" }
 
+# 按需开启的测试与探针(默认不编译)。clippy 步骤把它们全部打开:保证
+# 这些用例跟着代码演进而不会在 feature 后面腐坏;运行仍需显式
+# --features。各 feature 的含义见对应 crate 的 Cargo.toml
+probe_features := "liuma-desktop/real-llm,liuma-desktop/real-log,liuma-desktop/rss-probe,liuma-app/real-log,liuma-core/real-log,liuma-host/real-log"
+
 default:
     @just --list
 
@@ -17,8 +22,8 @@ preflight:
     bash scripts/verify-preflight
 
 # verify 脚本全集:格式 / lint / 测试 / 契约 / e2e / 链接 / 桌面文案 / 锁恢复式
-# 门禁 / SAFETY 注释门禁
-verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks safety
+# 门禁 / SAFETY 注释门禁 / 静默跳过门禁
+verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks safety skips
     @echo "verify: ALL GREEN"
 
 # 桌面客户端(GPUI 原生 UI):构建 liuma-desktop;运行用 just desktop-run
@@ -60,6 +65,12 @@ safety:
     {{python}} scripts/verify-safety
     {{python}} scripts/verify-safety --self-test
 
+# 静默跳过门禁(AGENTS.md §2 [Flaky]:禁 #[ignore];测试不得「读环境变量
+# → return」——按需运行的用例走 cargo feature)+ 门禁自测(防假绿)
+skips:
+    {{python}} scripts/verify-skips
+    {{python}} scripts/verify-skips --self-test
+
 # 桌面文案门禁(唯一文案系统 = rust-i18n;五条规则:CJK 零容忍 / 英文 chrome
 # 零容忍 / locale 键齐备 / 键闭环 / 占位闭环)+ 门禁自测(夹具正反例,防假绿)
 desktop-i18n:
@@ -69,8 +80,9 @@ desktop-i18n:
 fmt-check:
     cargo fmt --all --check
 
+# all-targets + probe_features:按需测试与探针一并 lint(只编译不运行)
 clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --features {{probe_features}} -- -D warnings
 
 test:
     cargo test --workspace

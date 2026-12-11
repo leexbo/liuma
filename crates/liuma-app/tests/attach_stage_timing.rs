@@ -1,7 +1,9 @@
-//! attach 路径分阶段计时(env 门控,默认跳过;dev profile 与
-//! `just desktop-run` 同条件)。跑法:
+//! attach 路径分阶段计时(feature `real-log` 门控,默认不编译;dev profile
+//! 与 `just desktop-run` 同条件)。跑法:
 //!   LIUMA_MEASURE_LOG=<session.jsonl> \
-//!   cargo test -p liuma-app --test attach_stage_timing -- --nocapture --test-threads=1
+//!   cargo test -p liuma-app --features real-log --test attach_stage_timing \
+//!     -- --nocapture --test-threads=1
+#![cfg(feature = "real-log")]
 
 use std::time::Instant;
 
@@ -10,10 +12,8 @@ use std::time::Instant;
 /// registry 的 attach 装配序
 #[test]
 fn attach_stage_timing() {
-    let Ok(path) = std::env::var("LIUMA_MEASURE_LOG") else {
-        eprintln!("[at] 跳过(未设 LIUMA_MEASURE_LOG)");
-        return;
-    };
+    let path = std::env::var("LIUMA_MEASURE_LOG")
+        .unwrap_or_else(|_| panic!("本测量需要 LIUMA_MEASURE_LOG 指向本地 session.jsonl"));
     let total = Instant::now();
 
     // ① load_log(解析 + 打包合并;attach 装配第一步)

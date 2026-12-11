@@ -1,8 +1,10 @@
-//! 宿主 attach 序列 RSS 实测(env 门控,默认跳过):把真实会话日志复制
-//! 进临时布局,按桌面打开会话的调用序逐步采样进程 RSS——定位「打开
-//! 大会话即 ~1GB 常驻」发生在宿主哪一步。跑法:
+//! 宿主 attach 序列 RSS 实测(feature `real-log` 门控,默认不编译):把真实
+//! 会话日志复制进临时布局,按桌面打开会话的调用序逐步采样进程 RSS——定位
+//! 「打开大会话即 ~1GB 常驻」发生在宿主哪一步。跑法:
 //!   LIUMA_MEASURE_LOG=<session.jsonl> \
-//!   cargo test -p liuma-core --release --test host_attach_residency -- --nocapture
+//!   cargo test -p liuma-core --release --features real-log \
+//!     --test host_attach_residency -- --nocapture
+#![cfg(feature = "real-log")]
 
 #[cfg(target_os = "macos")]
 fn rss_mb() -> f64 {
@@ -25,10 +27,8 @@ fn rss_mb() -> f64 {
 
 #[tokio::test]
 async fn host_attach_rss_curve() {
-    let Ok(src) = std::env::var("LIUMA_MEASURE_LOG") else {
-        eprintln!("[hr] 跳过(未设 LIUMA_MEASURE_LOG)");
-        return;
-    };
+    let src = std::env::var("LIUMA_MEASURE_LOG")
+        .unwrap_or_else(|_| panic!("本测量需要 LIUMA_MEASURE_LOG 指向本地 session.jsonl"));
     let sid = "s-measure".to_string();
     let root = std::env::temp_dir().join(format!("liuma-hr-{}", uuid::Uuid::new_v4().simple()));
     let ws = root.join("ws");

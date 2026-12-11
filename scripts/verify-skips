@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""verify-skips:静默跳过禁令门禁(AGENTS.md §2 [Flaky])。
+
+两条规则:
+
+1. 任何地方不得出现 `#[ignore]`(含 `#[ignore = "…"]`)。需要按需运行的
+   测试(真实 LLM、本地日志样本、诊断探针)用 cargo feature 门控
+   (`#[cfg(feature = "…")]`);`just verify` 的 clippy 步骤会把这些
+   feature 全部打开编译,放在 feature 后面不会腐坏。
+2. 测试函数体开头不得「探测环境 → return」:`let Ok(x) = std::env::var(…)
+   else { … return; }`、`if std::env::var(…).is_err() { … return; }`、
+   `if !Path::new(path).exists() { … return; }` 一类。「探测不到就
+   return」让用例在不校验任何东西的情况下报通过。环境输入缺失应当显式
+   失败(panic 并说明缺什么),或把用例整体放进 feature。
+
+规则 2 只看测试函数体的前几行(跳过守卫一定在函数开头),只认裸
+`return;`,探测只认读环境变量(`env::var` / `var_os`)与 `.exists()`。
+测试函数 = 带 `test` 属性的函数(`#[test]`、`#[tokio::test]`、
+`#[gpui_kit::test]` …);`#[cfg(test)]` 不算。生产代码里读环境后早退
+(功能探测)不在本门范围。
+
+词法切分来自同目录的 `rustlex`,与 `verify-locks` / `verify-safety`
+共用。
+
+用法:
+    python3 scripts/verify-skips              # 门禁
+    python3 scripts/verify-skips --self-test  # 门禁自测
+"""
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # 导入同目录模块不留 __pycache__
+from rustlex import lex
+
+REPO = Path(__file__).resolve().parent.parent
+
+IGNORE_ATTR = re.compile(r"#\[\s*ignore\b")
+TEST_FN_ATTR = re.compile(r"#\[\s*(?:[A-Za-z_]\w*::)*test\b")
+ENV_PROBE = re.compile(r"\benv::var(?:_os)?\s*\(|\bexists\(\)")
+BARE_RETURN = re.compile(r"(?<![\w])return\s*;")
+WINDOW_LINES = 8
+
+
+def _body_head(text: str, toks: list, k: int) -> str:
+    """`toks[k]` 的测试属性之后,函数体开头若干行的代码(trivia 不计)。"""
+    parts: list[str] = []
+    newlines = 0
+    started = False
+    j = k + 1
+    while j < len(toks) and newlines < WINDOW_LINES:
+        tok = toks[j]
+        if tok.kind == "code":
+            seg = text[tok.start:tok.end]
+            if not started:
+                brace = seg.find("{")  # 函数体的开花括号(签名里不会有)
+                if brace < 0:
+                    newlines += seg.count("\n")  # 签名跨行
+                    j += 1
+                    continue
+                newlines += seg.count("\n", 0, brace)
+                seg = seg[brace:]
+                started = True
+            lines = seg.split("\n")
+            room = WINDOW_LINES - newlines
+            if len(lines) > room:
+                # 代码段可能横跨整个函数:截到窗口,窗口即满
+                seg = "\n".join(lines[:room])
+                newlines = WINDOW_LINES
+            else:
+                newlines += seg.count("\n")
+            parts.append(seg)
+        else:
+            newlines += text.count("\n", tok.start, tok.end)
+        j += 1
+    return "".join(parts)
+
+
+def check_source(text: str) -> list[tuple[int, str]]:
+    """扫一段 Rust 源码,返回静默跳过的 `(行号, 说明)`。"""
+    toks = list(lex(text))
+    violations: list[tuple[int, str]] = []
+    for k, tok in enumerate(toks):
+        if tok.kind != "attr":
+            continue
+        attr = text[tok.start:tok.end]
+        if IGNORE_ATTR.search(attr):
+            violations.append((tok.line, "#[ignore]"))
+        elif TEST_FN_ATTR.search(attr):
+            head = _body_head(text, toks, k)
+            if ENV_PROBE.search(head) and BARE_RETURN.search(head):
+                violations.append((tok.line, "test returns early when its input is absent"))
+    return violations
+
+
+def check(repo: Path) -> list[str]:
+    problems: list[str] = []
+    for path in sorted((repo / "crates").rglob("*.rs")):
+        if "target" in path.relative_to(repo).parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "ignore" not in text and "test" not in text:
+            continue
+        for line, what in check_source(text):
+            problems.append(f"{path.relative_to(repo)}:{line}: {what}")
+    return problems
+
+
+def self_test() -> list[str]:
+    """夹具正反例:每条注明期望,返回失败项。"""
+    guard = '    let Ok(x) = std::env::var("X") else {\n        eprintln!("skip");\n        return;\n    };\n'
+    cases: list[tuple[str, str, int]] = [
+        # (标签, 源码, 期望违规数)
+        ("ignore-with-reason", '#[test]\n#[ignore = "why"]\nfn t() {}', 1),
+        ("ignore-plain", "#[test]\n#[ignore]\nfn t() {}", 1),
+        ("ignore-in-comment-and-string", '// #[ignore]\nfn t() { let s = "#[ignore]"; }', 0),
+        ("env-let-else", f"#[test]\nfn t() {{\n{guard}}}", 1),
+        ("env-if-is-err",
+         '#[test]\nfn t() {\n    if std::env::var("X").is_err() {\n        return;\n    }\n}', 1),
+        ("env-var-os",
+         '#[tokio::test]\nasync fn t() {\n    let Some(x) = std::env::var_os("X") else {\n        return;\n    };\n}', 1),
+        ("test-attr-is-path",
+         '#[gpui_kit::test]\nfn t() {\n    if std::env::var("X").is_err() {\n        return;\n    }\n}', 1),
+        ("test-attr-with-args",
+         '#[tokio::test(flavor = "multi_thread")]\nasync fn t() {\n    if std::env::var("X").is_err() {\n        return;\n    }\n}', 1),
+        ("stacked-attrs",
+         '#[cfg(feature = "x")]\n#[test]\nfn t() {\n    if std::env::var("X").is_err() {\n        return;\n    }\n}', 1),
+        ("env-read-without-return",
+         '#[test]\nfn t() {\n    let x = std::env::var("X").unwrap();\n    assert!(!x.is_empty());\n}', 0),
+        ("return-without-env-read",
+         "#[test]\nfn t() {\n    for _ in 0..3 {\n        if ready() {\n            return;\n        }\n    }\n    panic!(\"timeout\");\n}", 0),
+        ("probe-beyond-window",
+         "#[test]\nfn t() {\n    for _ in 0..3 {\n        if ready() {\n            return;\n        }\n    }\n"
+         + "    tick();\n" * 10 + "    assert!(std::env::temp_dir().exists());\n}", 0),
+        ("return-beyond-window",
+         f"#[test]\nfn t() {{\n    let x = std::env::var(\"X\").ok();\n"
+         + "    tick();\n" * 9 + "    if x.is_none() {\n        return;\n    }\n}", 0),
+        ("return-in-comment-only",
+         '#[test]\nfn t() {\n    let x = std::env::var("X").ok();\n    // return;\n    assert!(x.is_none());\n}', 0),
+        ("env-write-is-not-a-skip",
+         "#[test]\nfn t() {\n    unsafe { std::env::set_var(\"X\", \"1\") };\n    assert!(true);\n}", 0),
+        ("path-exists-guard",
+         '#[test]\nfn t() {\n    const P: &str = "/x/y";\n'
+         "    if !std::path::Path::new(P).exists() {\n        return;\n    }\n}", 1),
+        ("exists-assert-is-not-a-skip",
+         '#[test]\nfn t() {\n    let p = std::env::temp_dir().join("x");\n    assert!(p.exists());\n}', 0),
+        ("production-code",
+         'fn probe() {\n    let Ok(x) = std::env::var("X") else {\n        return;\n    };\n}', 0),
+        ("cfg-test-is-not-a-test-function",
+         '#[cfg(test)]\nmod m {\n    fn helper() {\n        let Ok(x) = std::env::var("X") else {\n            return;\n        };\n    }\n}', 0),
+    ]
+    failures: list[str] = []
+    for tag, src, want in cases:
+        got = len(check_source(src))
+        if got != want:
+            failures.append(f"{tag}: 期望 {want} 处违规,实际 {got} 处")
+    # 路径选择:crates/ 下全部 .rs(含 tests/)都检查,target/ 跳过
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src_dir = root / "crates" / "liuma-x" / "src"
+        (src_dir / "target").mkdir(parents=True)
+        for rel in ("lib.rs", "target/x.rs"):
+            (src_dir / rel).write_text('#[test]\n#[ignore]\nfn t() {}\n', encoding="utf-8")
+        found = check(root)
+        if found != ["crates/liuma-x/src/lib.rs:2: #[ignore]"]:
+            failures.append(f"path-selection: 实际 {found}")
+    return failures
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        failures = self_test()
+        for f in failures:
+            print(f"self-test failed: {f}")
+        print(f"verify-skips --self-test: {'FAILED' if failures else 'OK'}")
+        return 1 if failures else 0
+    problems = check(REPO)
+    for p in problems:
+        print(f"silent skip: {p}")
+    print(f"verify-skips: {'FAILED' if problems else 'OK'}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

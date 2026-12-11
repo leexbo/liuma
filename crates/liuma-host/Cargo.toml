@@ -5,6 +5,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+# 按需开启的测试(需要本地真实会话日志;默认不编译也不运行——AGENTS.md
+# §2:不得「探测不到就 return」静默跳过)。`just verify` 的 clippy 步骤会把
+# 它编译并 lint。跑法:
+#   LIUMA_REAL_LOG=<session.jsonl> cargo test -p liuma-host \
+#     --features real-log --test real_log_roundtrip -- --nocapture
+[features]
+real-log = []
+
 [dependencies]
 liuma-attachment.workspace = true
 liuma-agent-loop.workspace = true
