@@ -280,6 +280,17 @@ const CACHE_MIN_BYTES: usize = 512;
 /// 域内自持高亮缓存(见 kits::cache;key 撞车互不可见)
 static CACHE: MemoCache<Vec<Vec<Span>>> = MemoCache::new(CACHE_CAP, CACHE_MIN_BYTES);
 
+/// 字节偏移收敛到字符边界(向下取整):`i` 先 clip 到 `0..=text.len()`,
+/// 落在多字节字符内部时回退到该字符起点。切片前的统一防崩点(切在
+/// 中文 3 字节字符中间会 panic)。
+pub(crate) fn floor_boundary(text: &str, mut i: usize) -> usize {
+    i = i.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 // ── tree-sitter 引擎(Zed 同款管线;预览代码高亮)─────────────
 
 /// tree-sitter 全量高亮:语言经 `LanguageRegistry`(聚合 feature 已
@@ -316,23 +327,18 @@ pub(crate) fn treesitter_spans(lang: &str, text: &str, dark: bool) -> Option<Vec
     // 字节边界安全化:上游 styles 的 range 端点理应已 clip 到字符边界,
     // 但切行后 seg_end = range.end.min(line_end) 与末哨兵运算仍可能在
     // 多字节字符(中文 3 字节)中间落点——切片崩 char boundary(真机
-    // 崩溃:大文件含中文时点产物卡死)。floor/ceil 一律收敛到边界。
-    let floor_boundary = |mut i: usize| {
-        while i > 0 && !text.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
-    };
+    // 崩溃:大文件含中文时点产物卡死)。floor/ceil 一律收敛到边界
+    // ([`floor_boundary`])。
     for (range, style) in styles {
         let Some(color) = style.color else {
             continue;
         };
         let color = Rgba::from(color);
         let mut line = line_starts.partition_point(|&s| s <= range.start) - 1;
-        let mut offset = floor_boundary(range.start);
+        let mut offset = floor_boundary(text, range.start);
         while line < out.len() && offset < range.end {
             let line_end = line_starts[line + 1].saturating_sub(1).max(offset);
-            let seg_end = floor_boundary(range.end.min(line_end));
+            let seg_end = floor_boundary(text, range.end.min(line_end));
             if offset < seg_end {
                 let seg = &text[offset..seg_end];
                 if !seg.is_empty() {
@@ -346,7 +352,7 @@ pub(crate) fn treesitter_spans(lang: &str, text: &str, dark: bool) -> Option<Vec
             }
             if offset < range.end {
                 offset = line_starts[line + 1].max(offset + 1);
-                offset = floor_boundary(offset);
+                offset = floor_boundary(text, offset);
                 line += 1;
             }
         }

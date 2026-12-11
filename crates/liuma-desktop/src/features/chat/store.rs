@@ -1559,6 +1559,9 @@ impl AppStore {
                         continue; // 自引用跳过
                     }
                     if let Ok(history) = host.history(ref_sid, None, 1024).await {
+                        // 快照覆盖到的 seq = 分页尾条事件(须早于 into_iter 取)
+                        let captured_through_seq =
+                            history.events.last().map(|e| e.event.seq).unwrap_or(0);
                         let events: Vec<serde_json::Value> = history
                             .events
                             .into_iter()
@@ -1571,12 +1574,11 @@ impl AppStore {
                             })
                             .collect();
                         let snap = super::reference::session_snapshot(
-                            &[super::reference::SnapshotSession {
+                            &super::reference::SnapshotSession {
                                 session_id: ref_sid.clone(),
                                 label: label.clone(),
-                                retained: 0,
-                                original: 0,
-                            }],
+                                captured_through_seq,
+                            },
                             &events,
                         );
                         if snap.contains("sessionId") {
@@ -1986,9 +1988,13 @@ impl AppStore {
             return;
         };
         let current = input.read(cx).text().to_string();
-        // 替换 token[..start] 与 [end..) → mention + 尾随空格
-        let before = &current[..start.min(current.len())];
-        let after = &current[end.min(current.len())..];
+        // 替换 token[..start] 与 [end..) → mention + 尾随空格。hit 相对
+        // 当前文本可能已陈旧(补全期间文本被改写):切点收敛到字符边界,
+        // 防落在多字节字符中间 panic
+        let start = crate::kits::highlight::floor_boundary(&current, start);
+        let end = crate::kits::highlight::floor_boundary(&current, end).max(start);
+        let before = &current[..start];
+        let after = &current[end..];
         let new_text = format!("{before}{replacement} {after}");
         let new_cursor = (before.len() + replacement.len() + 1).min(new_text.len());
         input.update(cx, |s, cx| {
