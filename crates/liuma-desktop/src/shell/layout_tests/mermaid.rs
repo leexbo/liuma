@@ -603,37 +603,58 @@ fn mermaid_source_selected_across_block_edge(cx: &mut TestAppContext) {
     // 换视图渲染过帧队列,满载下单帧断言会抢跑——轮询
     wait_bounds_state(cx, &mut wcx, code_sel, true);
     redraw(cx, &mut wcx);
-    let b = wcx.debug_bounds(code_sel).expect("代码态未渲染");
-    let y = b.origin.y + b.size.height / 2.;
     // 跨卡片上边界拖:起点在代码态内,终点落回上方段落,块整体并入选区。
+    // 满载下整段手势会落空,丢的是**按下**(实测选区为空——其后重发移动
+    // 无济于事,松手重按即成),故按批重试:每批 悬停前置 → 重绘取新坐标 →
+    // 按下 → 重发移动(同 click_sel / click_until 纪律),批间松手。拖选
+    // 逻辑本身坏则批批落空,照旧红
     let card_static: &'static str = Box::leak(card.clone().into_boxed_str());
-    let card_b = wcx.debug_bounds(card_static).expect("卡片边界缺失");
-    wcx.simulate_mouse_down(
-        gpui_kit::Point {
-            x: b.origin.x + px(20.),
-            y,
-        },
-        MouseButton::Left,
-        gpui_kit::Modifiers::default(),
-    );
-    cx.run_until_parked();
-    // 满载下拖选事件偶发被并帧吞掉,重发移动直至选区含图源(拖选逻辑
-    // 本身坏则照旧红)
+    let start_in = |b: Bounds<Pixels>| gpui_kit::Point {
+        x: b.origin.x + px(20.),
+        y: b.origin.y + b.size.height / 2.,
+    };
     let mut selected = String::new();
-    for _ in 0..50 {
+    let mut last_end: Option<gpui_kit::Point<Pixels>> = None;
+    for attempt in 1..=3 {
+        if let Some(at) = last_end {
+            // 上一批的按下可能仍被按住:先松手,回到可重新起拖的状态
+            wcx.simulate_mouse_up(at, MouseButton::Left, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            redraw(cx, &mut wcx);
+        }
+        let b = wcx.debug_bounds(code_sel).expect("代码态未渲染");
+        let card_b = wcx.debug_bounds(card_static).expect("卡片边界缺失");
+        let end = gpui_kit::Point {
+            x: b.origin.x + px(20.),
+            y: card_b.origin.y - px(40.),
+        };
+        last_end = Some(end);
+        // 悬停前置 + 重绘 + 取新坐标(同 click_sel:命中盒随帧落地)
         wcx.simulate_mouse_move(
-            gpui_kit::Point {
-                x: b.origin.x + px(20.),
-                y: card_b.origin.y - px(40.),
-            },
-            MouseButton::Left,
+            start_in(b),
+            None::<MouseButton>,
             gpui_kit::Modifiers::default(),
         );
+        wcx.refresh().expect("刷新失败");
         cx.run_until_parked();
-        selected = wcx.update(gpui_kit::base::TextSelection::selected_text);
+        let start = wcx
+            .debug_bounds(code_sel)
+            .map(start_in)
+            .unwrap_or(start_in(b));
+        wcx.simulate_mouse_down(start, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        for _ in 0..50 {
+            wcx.simulate_mouse_move(end, MouseButton::Left, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            selected = wcx.update(gpui_kit::base::TextSelection::selected_text);
+            if selected.contains("WASM 组件") {
+                break;
+            }
+        }
         if selected.contains("WASM 组件") {
             break;
         }
+        eprintln!("[拖选] 第 {attempt} 批手势后选区未含图源,松手重按");
     }
     assert!(
         selected.contains("WASM 组件"),
