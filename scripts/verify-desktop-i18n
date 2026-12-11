@@ -6,7 +6,9 @@
 把键名原样显示到界面上,故以下五条全部零容忍,违规即 FAIL:
 
 1. 生产代码区 **CJK 文案零容忍** —— 代码内联中文文案(注释/文档不扫,
-   中文注释是仓库惯例;`_tests.rs` 与 `#[cfg(test)]` 区段豁免)。
+   中文注释是仓库惯例;测试代码豁免——`_tests.rs`、`tests/` 目录、
+   out-of-line 测试模块(`<模块>/tests.rs`、`#[cfg(test)] mod x;`
+   引入的目录)与行内 `#[cfg(test)]` 区段)。
 2. 生产代码区 **ASCII UI 文案零容忍** —— 豁免面是本文件的 `EXEMPT_CALLS` /
    `EXEMPT_TEXT` 显式清单(element id / debug selector、wire-JSON 键、
    宿主数据匹配串、字体族、路径片段、技术标识与文件类型徽章……)。
@@ -33,6 +35,9 @@
 import re
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True  # 导入同目录模块不留 __pycache__
+from rustmod import is_test_only_path
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "crates" / "liuma-desktop" / "src"
@@ -566,7 +571,11 @@ def scan_rs_tree(repo: Path):
     for path in sorted(src.rglob("*.rs")):
         if path.is_relative_to(dict_dir):
             continue
-        rs = RsScan(path, whole_test=path.name.endswith("_tests.rs"))
+        # 整份是测试的文件(`_tests.rs`、out-of-line 测试模块……)与行内
+        # `#[cfg(test)]` 区段同样豁免规则 1/2
+        rs = RsScan(
+            path, whole_test=is_test_only_path(path.relative_to(repo), repo)
+        )
         rs.scan(path.read_text(encoding="utf-8"))
         rel = str(path.relative_to(repo)).replace("\\", "/")
         cjk += [(rel, ln, txt) for ln, txt in rs.cjk]
@@ -684,6 +693,17 @@ SELFTEST_FILES = {
     "crates/liuma-desktop/src/placeholders.rs": (
         'fn f() { let _ = t!("a.b", x = 1); }\n'
     ),
+    # out-of-line 测试模块:被 `#[cfg(test)] mod tests;` 引入的文件整份豁免
+    # (文案须落在断言宏之外——那是 dev 豁免面,测不出本条规则)
+    "crates/liuma-desktop/src/features/chat.rs": '#[cfg(test)]\nmod tests;\n',
+    "crates/liuma-desktop/src/features/chat/tests.rs": (
+        'fn t() { let zh = "排队的问题"; let en = "Queued question"; }\n'
+    ),
+    # 名字叫 tests.rs 但引入处没有 #[cfg(test)]:按生产代码检查
+    "crates/liuma-desktop/src/features/loose.rs": 'mod tests;\n',
+    "crates/liuma-desktop/src/features/loose/tests.rs": (
+        'fn t() { let _ = "裸模块里的中文"; let _ = "Loose module text"; }\n'
+    ),
     # 规则 2 正例:带 #(){} 的 chrome(放宽 CHROME_SHAPE 后必须仍被抓住)
     "crates/liuma-desktop/src/hash_chrome.rs": (
         'fn f() { div().child("Block #1 text").child("Step 2 (x)"); }\n'
@@ -726,6 +746,13 @@ def self_test(tmp_root: Path) -> list:
 
     expect("规则1 CJK", 'src/cjk.rs:1 代码内联中文文案')
     expect_absent("规则1 不扫测试区", 'chrome.rs:8')
+    expect_absent("规则1 豁免 out-of-line 测试模块", 'features/chat/tests.rs')
+    expect(
+        "规则1 未门控的 tests.rs 仍查",
+        'features/loose/tests.rs:1 代码内联中文文案',
+    )
+    expect_absent("规则2 豁免 out-of-line 测试模块", 'features/chat/tests.rs')
+    expect("规则2 未门控的 tests.rs 仍查", 'features/loose/tests.rs: 1 处英文 UI 文案')
     expect("规则2 英文 chrome", "chrome.rs: 1 处英文 UI 文案")
     expect("规则2 #(){} chrome", "hash_chrome.rs: 2 处英文 UI 文案")
     expect_absent("规则2 豁免 id/技术标识", 'session-row')

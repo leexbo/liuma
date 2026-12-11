@@ -23,7 +23,8 @@ out-of-line 的测试模块——`<模块目录>/tests.rs`,或被
 (AGENTS「假绿」禁令)。
 
 词法切分(注释 / 字符串 / 属性的越过)来自同目录的 `rustlex`,与
-`verify-safety` 共用。
+`verify-safety` 共用;「整份是测试」的路径规则来自同目录的 `rustmod`,
+与 `verify-desktop-i18n` 共用。
 
 用法:
     python3 scripts/verify-locks              # 门禁
@@ -36,6 +37,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # 导入同目录模块不留 __pycache__
 from rustlex import lex
+from rustmod import is_test_only_path
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -101,69 +103,6 @@ def check_source(text: str) -> list[tuple[int, str]]:
                 continue
             i += 1
     return violations
-
-
-# 带 #[cfg(test)] 的 out-of-line 模块声明:`#[cfg(test)] mod x;`
-# (两者之间可叠其它属性)
-TEST_MOD_DECL = re.compile(
-    r"#\[cfg\(\s*(?:all\(\s*)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*"
-    r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
-)
-
-
-def _owner_module_file(directory: Path):
-    """directory 作为 out-of-line 模块时,声明它的那个文件。"""
-    if directory.name == "src":
-        for name in ("lib.rs", "main.rs"):
-            if (directory / name).is_file():
-                return directory / name
-        return None
-    beside = directory.parent / f"{directory.name}.rs"
-    inside = directory / "mod.rs"
-    if beside.is_file():
-        return beside
-    if inside.is_file():
-        return inside
-    return None
-
-
-def _declares_test_module(owner: Path, name: str) -> bool:
-    try:
-        text = owner.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    return any(m.group(1) == name for m in TEST_MOD_DECL.finditer(text))
-
-
-def is_test_only_path(rel: Path, repo: Path) -> bool:
-    """路径上的文件是否整份都是测试代码。
-
-    除按名字判断(tests/ 目录、`*_tests.rs`、build.rs)之外,还认两种
-    out-of-line 形式:`<模块目录>/tests.rs`,以及被
-    `#[cfg(test)] mod x;` 引入的模块目录下的任意文件。
-    """
-    parts = rel.parts
-    name = rel.name
-    if (
-        name.endswith("_tests.rs")
-        or name == "build.rs"
-        or any(p in ("tests", "examples", "benches") for p in parts[:-1])
-    ):
-        return True
-    directory = rel.parent
-    if name == "tests.rs":
-        owner = _owner_module_file(repo / directory)
-        if owner is not None and _declares_test_module(owner, "tests"):
-            return True
-    for ancestor in [directory, *directory.parents]:
-        if ancestor == Path("."):
-            break
-        # 模块目录的声明写在「父模块的文件」里(P/mod.rs 或 P.rs;crate 根
-        # 是 src/lib.rs 或 src/main.rs)
-        owner = _owner_module_file(repo / ancestor.parent)
-        if owner is not None and _declares_test_module(owner, ancestor.name):
-            return True
-    return False
 
 
 def check(repo: Path) -> list[str]:
