@@ -384,7 +384,9 @@ impl LoopEngine {
     /// 日志内最近一条 `turn/start` 的 data.route(路由基线;
     /// None = 该 turn 未落路由或无 turn)。通告对比的取数面
     fn last_turn_route(log: &Mutex<EventLog>) -> Option<Value> {
-        let l = log.lock().ok()?;
+        // 恢复式取锁:中毒也取回原值(此前 .ok()? 把中毒当成「无基线」,
+        // 该回合的 [model changed] 通告被静默跳过)
+        let l = log.lock().unwrap_or_else(|p| p.into_inner());
         l.last_matching("turn/start", |ev| {
             ev.data.get("route").is_some_and(|r| r.is_object())
         })
@@ -436,12 +438,13 @@ impl LoopEngine {
     /// 在引擎持有共享日志后调用。
     pub fn restore_projection(&mut self) {
         let projection = &mut self.projection;
-        if let Ok(l) = self.log.lock() {
-            // 定向收集(restore 只消费 user/message 与折叠摘要;整表
-            // 展开在长会话 ≈ 379MB 瞬时分配,attach 每次都跑)
-            let snap = l.collect_of_types(&["user/message", "compaction/summary"]);
-            projection.restore(&snap);
-        }
+        // 恢复式取锁:中毒也取回原值继续(此前 if let Ok 在中毒时静默
+        // 跳过恢复,重开会话的去重/快照态退化且无任何痕迹)
+        let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        // 定向收集(restore 只消费 user/message 与折叠摘要;整表
+        // 展开在长会话 ≈ 379MB 瞬时分配,attach 每次都跑)
+        let snap = l.collect_of_types(&["user/message", "compaction/summary"]);
+        projection.restore(&snap);
     }
 
     /// 认领所有待处理的中途输入并落档(唯一写入者 = 引擎,单线程保证
@@ -460,9 +463,9 @@ impl LoopEngine {
             return Ok(Vec::new());
         };
         let entries: Vec<SteerInput> = {
-            let mut b = buf
-                .lock()
-                .map_err(|_| LoopError::Log("steer 缓冲锁中毒".into()))?;
+            // 恢复式取锁:中毒也取回原值认领(此前 map_err 让整回合以
+            // 「steer 缓冲锁中毒」中止,缓冲里的中途输入留在原地无人消费)
+            let mut b = buf.lock().unwrap_or_else(|p| p.into_inner());
             b.drain(..).collect()
         };
         if entries.is_empty() {
@@ -619,9 +622,10 @@ impl LoopEngine {
         ev: EventEnvelope,
         sink: &mut dyn FnMut(&EventEnvelope),
     ) -> Result<u64, LoopError> {
-        let mut log = log
-            .lock()
-            .map_err(|_| LoopError::Log("log 锁中毒".into()))?;
+        // 恢复式取锁:中毒也取回原值继续——EventLog 纯内存,append 自带
+        // seq 连续性守卫(LogError::NotContiguous),完整性由结构校验兜底
+        // 而非中止回合(此前 map_err 让中毒后的每次写入都以失败退场)
+        let mut log = log.lock().unwrap_or_else(|p| p.into_inner());
         let seq = log.append(ev).map_err(|e| LoopError::Log(e.to_string()))?;
         // 构造不变式:刚 append 的 seq 必在日志内(AGENTS.md §1 ①)
         #[allow(clippy::expect_used)]
@@ -1007,10 +1011,14 @@ impl LoopEngine {
 
             // 每 step 重建 header(per-request 组装):turn 中途落档的
             // 状态事件(计划批准切 standard)立即生效于下一步提示词段。
-            // 工具声明不来自日志——重建后由引擎重注。锁失败 = 沿用旧 header。
-            let rebuilt = match (self.header_rebuilder.as_ref(), self.log.lock().ok()) {
-                (Some(rebuild), Some(l)) => Some(rebuild(&l)),
-                _ => None,
+            // 工具声明不来自日志——重建后由引擎重注。恢复式取锁(中毒也
+            // 取回原值重建;此前 .ok() 把中毒当成「无重建器」)。
+            let rebuilt = match self.header_rebuilder.as_ref() {
+                Some(rebuild) => {
+                    let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
+                    Some(rebuild(&l))
+                }
+                None => None,
             };
             if let Some(header) = rebuilt {
                 self.header = header;
@@ -1117,8 +1125,10 @@ impl LoopEngine {
                 && let Some((current, sections)) = provider()
             {
                 // 折叠遮蔽命中 retained 时先失效(读日志判定;refresh_fold
-                // 只看 compaction/summary,定向收集免整表展开)
-                if let Ok(l) = self.log.lock() {
+                // 只看 compaction/summary,定向收集免整表展开)。守卫限定
+                // 在块内:下方 commit 会再次取同一把锁,同线程重入即死锁
+                {
+                    let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
                     let snap = l.collect_of_types(&["compaction/summary"]);
                     self.projection.refresh_fold(&snap);
                 }
@@ -1132,9 +1142,8 @@ impl LoopEngine {
                         sink,
                     )?;
                     // 观察注入事件,retained 更新为新快照(seq/text)
-                    if let Ok(l) = self.log.lock()
-                        && let Some(ev) = l.get(injected_seq)
-                    {
+                    let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(ev) = l.get(injected_seq) {
                         self.projection.observe_event(&ev);
                     }
                 }
@@ -1712,10 +1721,9 @@ impl LoopEngine {
 
     /// 重新派生模型可见消息(折叠/溢出重试后刷新请求面;与出网前同源)
     fn visible_messages(&self) -> Result<Value, LoopError> {
-        let log = self
-            .log
-            .lock()
-            .map_err(|_| LoopError::Log("log 锁中毒".into()))?;
+        // 恢复式取锁:中毒也取回原值(此前 map_err 让中毒后的请求面派生
+        // 恒以失败退场)
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         let snap: Vec<EventEnvelope> = log.iter().collect();
         Ok(derive_visible_messages(snap.iter()))
     }
@@ -1809,9 +1817,7 @@ impl LoopEngine {
         T: LlmTransport + crate::summarizer::Summarizer,
     {
         let events: Vec<EventEnvelope> = {
-            let Ok(l) = log.lock() else {
-                return Err(LoopError::Log("log 锁中毒".into()));
-            };
+            let l = log.lock().unwrap_or_else(|p| p.into_inner());
             l.iter().collect()
         };
         let visible = derive_visible_messages(events.iter());
@@ -1899,9 +1905,7 @@ impl LoopEngine {
         // 生效:裁定方已落 decision/pruned,日志是唯一权威(本地 events
         // 快照早于裁定落档),重派生后再切前缀
         let visible = if advice.applied {
-            let Ok(l) = log.lock() else {
-                return Err(LoopError::Log("log 锁中毒".into()));
-            };
+            let l = log.lock().unwrap_or_else(|p| p.into_inner());
             derive_visible_messages(l.iter().collect::<Vec<_>>().iter())
         } else {
             visible
@@ -2029,9 +2033,7 @@ impl LoopEngine {
         // 长时间显示压缩前占用(真机反馈「压缩后上下文没变」)。此处
         // 以压缩后派生面字符量估算,落载荷供 stats fold 重置。
         let remaining_tokens = {
-            let Ok(l) = log.lock() else {
-                return Err(LoopError::Log("log 锁中毒".into()));
-            };
+            let l = log.lock().unwrap_or_else(|p| p.into_inner());
             derive_visible_messages(l.iter().collect::<Vec<_>>().iter())
                 .to_string()
                 .chars()
@@ -2244,6 +2246,225 @@ mod tests {
             vec![4, 5],
             "基线 3 条 turn/start 上两轮应收到 4、5(维护字段与全日志计数等价)"
         );
+    }
+
+    /// 把一把标准库互斥锁置为中毒(另起线程持锁 panic)。中毒即静默:
+    /// 这里的 panic 是手段不是失败,不往测试输出里刷噪音。
+    fn poison<T: Send + 'static>(lock: &Arc<Mutex<T>>) {
+        let target = Arc::clone(lock);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let joined = std::thread::spawn(move || {
+            let _guard = target.lock().unwrap();
+            panic!("poison the mutex on purpose");
+        })
+        .join();
+        std::panic::set_hook(prev_hook);
+        assert!(joined.is_err(), "毒化线程应以 panic 收场");
+        assert!(lock.lock().is_err(), "锁应已中毒");
+    }
+
+    /// 回归锁(锁恢复式,AGENTS.md §1):日志锁中毒后引擎照常跑完整
+    /// 回合——提交、每步 header 重建、runtime-context 注入与观察都不再
+    /// 以「锁中毒」退场或静默跳过。中毒只说明持锁线程曾 panic;EventLog
+    /// 纯内存且 append 自带 seq 连续性守卫,取回原值继续即可。
+    #[tokio::test]
+    async fn poisoned_log_turn_still_commits_and_injects() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        poison(&log);
+        let mut engine = LoopEngine::new(header(), Arc::clone(&log));
+        // header 重建与 runtime-context 注入读的是同一把锁
+        engine.set_header_rebuilder(Box::new(|_l| RequestHeader {
+            model: "rebuilt".into(),
+            ..header()
+        }));
+        engine.set_context_provider(Box::new(|| {
+            Some(("policy snapshot".to_string(), Vec::new()))
+        }));
+        let mut transport = EmptyTransport;
+        let mut tools = NoTools;
+        let clock = || 1i64;
+        let out = engine
+            .run_turn(
+                "hi",
+                None,
+                &[],
+                &[],
+                &[],
+                &mut transport,
+                &mut tools,
+                &clock,
+                &mut |_| {},
+            )
+            .await
+            .expect("日志锁中毒不得让回合失败");
+        assert_eq!(
+            engine.header.model, "rebuilt",
+            "header 重建不得因中毒被跳过"
+        );
+        assert_eq!(
+            engine.projection.retained_text(),
+            Some("policy snapshot"),
+            "注入事件的观察不得因中毒被跳过"
+        );
+        // 事件照常落档且 seq 连续;turn/end 是末条
+        let seqs: Vec<u64> = log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|ev| ev.seq)
+            .collect();
+        assert!(!seqs.is_empty());
+        assert!(
+            seqs.windows(2).all(|w| w[1] == w[0] + 1),
+            "seq 应连续:{seqs:?}"
+        );
+        assert_eq!(out.seq_range.1, *seqs.last().unwrap());
+    }
+
+    /// 回归锁(锁恢复式):重开会话的投影恢复不因日志锁中毒被静默
+    /// 跳过(此前 if let Ok 在中毒时直接不恢复,runtime-context 的去重
+    /// 基线丢失且无任何痕迹)。
+    #[tokio::test]
+    async fn poisoned_log_restore_projection_still_restores() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        // 干净日志上先注入一次 runtime-context 快照(留下 owned user/message)
+        let mut first = LoopEngine::new(header(), Arc::clone(&log));
+        first.set_context_provider(Box::new(|| {
+            Some(("policy snapshot".to_string(), Vec::new()))
+        }));
+        {
+            let mut transport = EmptyTransport;
+            let mut tools = NoTools;
+            let clock = || 1i64;
+            first
+                .run_turn(
+                    "hi",
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &mut transport,
+                    &mut tools,
+                    &clock,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(first.projection.retained_text(), Some("policy snapshot"));
+        poison(&log);
+        // 重开会话:新引擎从同一份日志恢复投影
+        let mut reopened = LoopEngine::new(header(), Arc::clone(&log));
+        assert_eq!(reopened.projection.retained_text(), None);
+        reopened.restore_projection();
+        assert_eq!(
+            reopened.projection.retained_text(),
+            Some("policy snapshot"),
+            "锁中毒不得跳过投影恢复"
+        );
+    }
+
+    /// 回归锁(锁恢复式):路由基线读取不因日志锁中毒被当成「无基线」
+    ///(此前 .ok()? 让中毒后的换路由通告被静默漏发)。
+    #[tokio::test]
+    async fn poisoned_log_route_baseline_still_read() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        let mut engine = LoopEngine::new(header(), Arc::clone(&log));
+        engine.set_turn_route(Some(serde_json::json!({ "provider": "p", "model": "a" })));
+        let clock = || 1i64;
+        {
+            let mut transport = EmptyTransport;
+            let mut tools = NoTools;
+            engine
+                .run_turn(
+                    "hi",
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &mut transport,
+                    &mut tools,
+                    &clock,
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+        }
+        poison(&log);
+        engine.set_turn_route(Some(serde_json::json!({ "provider": "p", "model": "b" })));
+        {
+            let mut transport = EmptyTransport;
+            let mut tools = NoTools;
+            engine
+                .run_turn(
+                    "again",
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &mut transport,
+                    &mut tools,
+                    &clock,
+                    &mut |_| {},
+                )
+                .await
+                .expect("日志锁中毒不得让回合失败");
+        }
+        let notices = log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .collect_of_types(&["user/message"])
+            .into_iter()
+            .filter(|ev| ev.data["source"]["kind"].as_str() == Some("model-selection"))
+            .count();
+        assert_eq!(notices, 1, "中毒后换路由仍须注入一次通告");
+    }
+
+    /// 回归锁(锁恢复式):steer 缓冲锁中毒时中途输入仍被认领(此前整
+    /// 回合以「steer 缓冲锁中毒」中止,缓冲里的输入留在原地无人消费)。
+    #[tokio::test]
+    async fn poisoned_steer_buf_is_still_claimed() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        let steer = Arc::new(Mutex::new(VecDeque::new()));
+        steer.lock().unwrap().push_back(SteerInput {
+            id: "steer-1".into(),
+            text: "steer me".into(),
+            images: Vec::new(),
+            files: Vec::new(),
+            source: None,
+        });
+        let mut engine = LoopEngine::new(header(), Arc::clone(&log));
+        engine.set_steer_buf(Arc::clone(&steer));
+        poison(&steer);
+        let mut transport = EmptyTransport;
+        let mut tools = NoTools;
+        let clock = || 1i64;
+        engine
+            .run_turn(
+                "hi",
+                None,
+                &[],
+                &[],
+                &[],
+                &mut transport,
+                &mut tools,
+                &clock,
+                &mut |_| {},
+            )
+            .await
+            .expect("steer 缓冲锁中毒不得让回合失败");
+        assert!(
+            steer.lock().unwrap_or_else(|p| p.into_inner()).is_empty(),
+            "中途输入应被认领"
+        );
+        let claimed = log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .collect_of_types(&["user/message"])
+            .into_iter()
+            .any(|ev| ev.data["id"].as_str() == Some("steer-1"));
+        assert!(claimed, "认领的 steer 应落档为 user/message");
     }
 
     /// 路由事实层 + [model changed] 通告:turn/start 随生效路由落档;
