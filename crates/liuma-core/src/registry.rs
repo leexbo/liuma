@@ -1226,9 +1226,10 @@ fn push_stats_frame(
     // 锁内逐条补齐(均摊每回合至多一次,替代此前每 stats 事件全量扫)。
     // agg 同补:带外落的 compaction/stats 等统计事件若只喂 bd 不喂 agg,
     // 聚合面(占用/轮数)永久停在缺口前
-    if ev.seq > live.bd.next_seq()
-        && let Ok(l) = log.lock()
-    {
+    if ev.seq > live.bd.next_seq() {
+        // 恢复式取锁:中毒也取回原值补洞(此前 let-chain 在中毒时静默
+        // 跳过,聚合面永久停在缺口前)
+        let l = log.lock_recover();
         for s in live.bd.next_seq()..ev.seq {
             if let Some(missed) = l.get(s) {
                 if stats::StatsAgg::is_stats_event(&missed.r#type) {
@@ -2351,10 +2352,9 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         if let Some(slot) = self.get_slot(id)
             && let Some(inner) = slot.inner.get()
         {
-            let l = inner
-                .log
-                .lock()
-                .map_err(|_| RpcError::internal("log 锁中毒"))?;
+            // 恢复式取锁:中毒也取回原值(此前 map_err 让读取以
+            // 「log 锁中毒」失败)
+            let l = inner.log.lock_recover();
             Ok(l.iter().collect())
         } else {
             let path = self.slot_path(id);
@@ -4144,12 +4144,10 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         id: &str,
         first_text: &str,
     ) -> Result<(), String> {
-        // in-flight 去重:同会话已在生成则跳过
+        // in-flight 去重:同会话已在生成则跳过(恢复式取锁:中毒也取回
+        // 原值——此前 map_err 让标题生成整体失败)
         {
-            let mut in_flight = self
-                .title_gen_inflight
-                .lock()
-                .map_err(|_| "title_gen_inflight 锁中毒".to_string())?;
+            let mut in_flight = self.title_gen_inflight.lock_recover();
             if !in_flight.insert(id.to_string()) {
                 return Ok(()); // 已在生成;首个请求负责产出
             }
@@ -4187,11 +4185,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             if host.fake {
                 // fake 模式标题来自注入的 fake_title(测试演示);未注入 =
                 // 不生成,保持确定性回退标题(fake 不建真实 HTTP)。
-                let fake = host
-                    .fake_title
-                    .lock()
-                    .map_err(|_| "fake_title 锁中毒".to_string())?
-                    .clone();
+                let fake = host.fake_title.lock_recover().clone();
                 let title = fake.unwrap_or_default();
                 if title.is_empty() {
                     return Ok(()); // 未注入:跳过,回退标题生效
@@ -4239,10 +4233,11 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         .await;
 
-        // 清 in-flight
-        if let Ok(mut set) = self.title_gen_inflight.lock() {
-            set.remove(&id.to_string());
-        }
+        // 清 in-flight(恢复式取锁:中毒也清——跳过会让该会话的标题生成
+        // 永久被认为「在途」)
+        self.title_gen_inflight
+            .lock_recover()
+            .remove(&id.to_string());
         if let Err(e) = &result {
             eprintln!("[liuma-core] LLM 标题生成失败 {id}: {e}");
         }
@@ -5297,9 +5292,9 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         // durable 队列:折叠 splice 事件重建未消费条目——重启不丢排队消息
         session.set_context_window(self.session_context_window(id));
         let (pending, steer_items) = {
-            let l = session_log
-                .lock()
-                .map_err(|_| RpcError::internal("log 锁中毒"))?;
+            // 恢复式取锁:中毒也取回原值回放(此前 map_err 让附着以
+            // 「log 锁中毒」失败)
+            let l = session_log.lock_recover();
             replay_inbox(&l)
         };
         let steer_buf = Arc::new(Mutex::new(steer_items));
@@ -5311,9 +5306,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         let mut inbox_replayed = 0usize;
         if !subagent_session {
             let inbox: Vec<(String, String, Option<Value>)> = {
-                let Ok(l) = session_log.lock() else {
-                    return Err(RpcError::internal("log 锁中毒"));
-                };
+                let l = session_log.lock_recover();
                 liuma_tools::subagent::extract_inbox_pending(&l)
             };
             for (pid, text, source) in inbox {
@@ -5368,7 +5361,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         let last_seq = slot
             .inner
             .get()
-            .map(|i| i.log.lock().map(|l| l.high_water()).unwrap_or(0))
+            .map(|i| i.log.lock_recover().high_water())
             .unwrap_or(0);
         let _ = self.mux.send(frame(
             "session/subscribed",
@@ -6752,9 +6745,9 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         let slot = self.attach(session_id)?;
         let inner = slot.inner()?;
         let referenced = {
-            let Ok(log) = inner.log.lock() else {
-                return Err(RpcError::internal("log 锁中毒"));
-            };
+            // 恢复式取锁:中毒也取回原值(此前 let-else 让附件引用解析以
+            // 「log 锁中毒」失败)
+            let log = inner.log.lock_recover();
             log.iter().find_map(|ev| match ev.r#type.as_ref() {
                 "user/message" => liuma_attachment::image_blocks(&ev.data["content"])
                     .iter()
@@ -8544,95 +8537,85 @@ impl SpliceRecord {
 /// 幂等:修夏后调用均有 result、turn 均闭合,再跑零追加。
 /// 只在 attach 冷路径调用(此刻 pump/driver 未 spawn,单写者)。
 fn repair_dangling_calls(log: &Arc<Mutex<EventLog>>) {
-    let committed = log.lock().ok().and_then(|mut l| {
-        // 单临界区内「扫描 + 追加」:与引擎 commit / splice / goal_commit 互斥
-        let mut turn_open = false;
-        // 最近 assistant/message 的 (已用, provider id, name)
-        let mut last_tools: Vec<(bool, String, String)> = Vec::new();
-        let mut open_calls: Vec<(u64, String)> = Vec::new(); // (tool/call seq, provider id)
-        l.for_each(|ev| match ev.r#type.as_str() {
-            "turn/start" => turn_open = true,
-            "turn/end" | "turn/error" => turn_open = false,
-            "assistant/message" => {
-                last_tools = ev
-                    .data
-                    .get("tool_calls")
-                    .and_then(|v| v.as_array())
-                    .map(|calls| {
-                        calls
-                            .iter()
-                            .map(|c| {
-                                (
-                                    false,
-                                    c.get("id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    c.get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            }
-            "tool/call" => {
-                let name = ev.data.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let id = last_tools
-                    .iter_mut()
-                    .find(|(used, _, n)| !*used && n == name)
-                    .map(|(used, id, _)| {
-                        *used = true;
-                        id.clone()
-                    })
-                    .unwrap_or_default();
-                open_calls.push((ev.seq, id));
-            }
-            "tool/result" => {
-                if let Some(call) = ev.data.get("call").and_then(|v| v.as_u64()) {
-                    open_calls.retain(|(seq, _)| *seq != call);
-                }
-            }
-            _ => {}
-        });
-        if open_calls.is_empty() && !turn_open {
-            return None;
+    // 单临界区内「扫描 + 追加」:与引擎 commit / splice / goal_commit 互斥。
+    // 恢复式取锁:中毒也取回原值修夏(此前 .ok() 在中毒时静默跳过,
+    // 悬空 tool/call 与未闭合回合留在日志里不修)
+    let mut l = log.lock_recover();
+    let mut turn_open = false;
+    // 最近 assistant/message 的 (已用, provider id, name)
+    let mut last_tools: Vec<(bool, String, String)> = Vec::new();
+    let mut open_calls: Vec<(u64, String)> = Vec::new(); // (tool/call seq, provider id)
+    l.for_each(|ev| match ev.r#type.as_str() {
+        "turn/start" => turn_open = true,
+        "turn/end" | "turn/error" => turn_open = false,
+        "assistant/message" => {
+            last_tools = ev
+                .data
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .map(|calls| {
+                    calls
+                        .iter()
+                        .map(|c| {
+                            (
+                                false,
+                                c.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                c.get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
-        let mut out = Vec::new();
-        for (seq, id) in open_calls {
-            let ev = EventEnvelope::new(
-                "tool/result",
-                now_ms() as i64,
-                serde_json::json!({
-                    "call": seq,
-                    "id": id,
-                    "output": liuma_session::events::DANGLING_TOOL_PLACEHOLDER,
-                    "success": false,
-                }),
-            );
-            if let Ok(s) = l.append(ev)
-                && let Some(ev) = l.get(s)
-            {
-                out.push(ev);
+        "tool/call" => {
+            let name = ev.data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let id = last_tools
+                .iter_mut()
+                .find(|(used, _, n)| !*used && n == name)
+                .map(|(used, id, _)| {
+                    *used = true;
+                    id.clone()
+                })
+                .unwrap_or_default();
+            open_calls.push((ev.seq, id));
+        }
+        "tool/result" => {
+            if let Some(call) = ev.data.get("call").and_then(|v| v.as_u64()) {
+                open_calls.retain(|(seq, _)| *seq != call);
             }
         }
-        if turn_open {
-            let ev = EventEnvelope::new(
-                "turn/end",
-                now_ms() as i64,
-                serde_json::json!({ "cancelled": "session-restart" }),
-            );
-            if let Ok(s) = l.append(ev)
-                && let Some(ev) = l.get(s)
-            {
-                out.push(ev);
-            }
-        }
-        Some(out)
+        _ => {}
     });
-    drop(committed);
+    if open_calls.is_empty() && !turn_open {
+        return;
+    }
+    for (seq, id) in open_calls {
+        let ev = EventEnvelope::new(
+            "tool/result",
+            now_ms() as i64,
+            serde_json::json!({
+                "call": seq,
+                "id": id,
+                "output": liuma_session::events::DANGLING_TOOL_PLACEHOLDER,
+                "success": false,
+            }),
+        );
+        let _ = l.append(ev);
+    }
+    if turn_open {
+        let ev = EventEnvelope::new(
+            "turn/end",
+            now_ms() as i64,
+            serde_json::json!({ "cancelled": "session-restart" }),
+        );
+        let _ = l.append(ev);
+    }
 }
 
 /// 持久化汇形态(装配进 EventLog,在调用方日志锁内执行;锁内只做
@@ -9852,16 +9835,17 @@ async fn driver_loop(
         let ws_root = host0.resolve_session(&session_id).0;
         let home = liuma_host::default_liuma_root();
         let state = Mutex::new(liuma_host::InstructionRuntimeState::new());
-        if let Ok(mut st) = state.lock() {
+        // 恢复式取锁:中毒也取回原值恢复(此前任一把锁中毒都静默跳过,
+        // 指令基线不恢复)
+        {
+            let mut st = state.lock_recover();
             // 定向收集:compose 面只消费 user/message(visible_map),
             // 整表展开在 46 万事件会话 ≈ 379MB 瞬时分配
-            let snapshot = log
-                .lock()
-                .ok()
-                .map(|l| l.collect_of_types(&["user/message"]));
-            if let Some(snap) = snapshot {
-                st.restore_from_log(&snap);
-            }
+            let snapshot = {
+                let l = log.lock_recover();
+                l.collect_of_types(&["user/message"])
+            };
+            st.restore_from_log(&snapshot);
         }
         // turn 边界工作区快照(git 状态对比):Start 相记基线、End 相出
         // 变更载荷 → turn/end data.changes → 桌面交付变更层(bash 创建
@@ -9883,10 +9867,10 @@ async fn driver_loop(
             session.set_turn_route(Some(route));
         }
         session.set_instructions_provider(Box::new(move |touches| {
-            let Ok(mut st) = state.lock() else {
-                return None;
-            };
-            let events = log.lock().ok()?.collect_of_types(&["user/message"]);
+            // 恢复式取锁:中毒也取回原值(此前任一把锁中毒都返回 None,
+            // 该步的 workspace 指令整包缺席)
+            let mut st = state.lock_recover();
+            let events = log.lock_recover().collect_of_types(&["user/message"]);
             st.compose(&events, &home, &ws_root, touches)
         }));
     }
@@ -9899,8 +9883,9 @@ async fn driver_loop(
         let ws_root = host0.resolve_session(&session_id).0;
         session.set_context_provider(Box::new(move || {
             // 定向收集:权限快照只消费 sandbox/mode / approval/policy /
-            // permission/preset 三类
-            let events = log.lock().ok()?.collect_of_types(&[
+            // permission/preset 三类。恢复式取锁:中毒也取回原值(此前
+            // .ok()? 让该步的权限快照整段缺席)
+            let events = log.lock_recover().collect_of_types(&[
                 "sandbox/mode",
                 "approval/policy",
                 "permission/preset",
@@ -9936,23 +9921,24 @@ async fn driver_loop(
             let ws_root = host0.resolve_session(&session_id).0;
             let service = Arc::clone(&host0.skills);
             let state = Mutex::new(liuma_skill::SkillCatalogState::new());
-            if let Ok(mut st) = state.lock() {
+            // 恢复式取锁:中毒也取回原值恢复(此前任一把锁中毒都静默
+            // 跳过,重开会话的 skill 目录整包重发)
+            {
+                let mut st = state.lock_recover();
                 // 定向收集(恢复面只消费 skill-catalog 注入的 user/message;
                 // 此前整表深克隆 type+data ≈ 400MB 瞬时分配)
-                let snapshot = log.lock().ok().map(|l| {
+                let snapshot = {
+                    let l = log.lock_recover();
                     l.collect_of_types(&["user/message"])
                         .into_iter()
                         .map(|e| (e.r#type, e.data))
                         .collect::<Vec<_>>()
-                });
-                if let Some(snap) = snapshot {
-                    liuma_skill::SkillCatalogState::restore_from_log(&mut st, snap);
-                }
+                };
+                liuma_skill::SkillCatalogState::restore_from_log(&mut st, snapshot);
             }
             session.set_skill_catalog_provider(Box::new(move || {
-                let Ok(mut st) = state.lock() else {
-                    return None;
-                };
+                // 恢复式取锁:中毒也取回原值(此前 let-else 返回 None)
+                let mut st = state.lock_recover();
                 st.compose(&service, &ws_root)
             }));
         }
@@ -10033,7 +10019,10 @@ async fn driver_loop(
                         "content": text,
                         "source": { "kind": "plugin", "plugin": "hooks", "form": "session-start" },
                     });
-                    if let Ok(mut l) = ss_log.lock() {
+                    // 恢复式取锁:中毒也取回原值落档(此前 if let Ok 在中毒
+                    // 时静默丢弃 session-start 注入)
+                    {
+                        let mut l = ss_log.lock_recover();
                         let ev = EventEnvelope::new(
                             "user/message",
                             {
@@ -10171,7 +10160,10 @@ async fn driver_loop(
             .translator
             .take()
             .unwrap_or_else(|| Translator::new(provider_info.clone()));
-        if let Ok(l) = inner.log.lock() {
+        // 恢复式取锁:中毒也取回原值追平(此前 if let Ok 在中毒时跳过,
+        // 翻译器与统计态停在缺口前)
+        {
+            let l = inner.log.lock_recover();
             l.for_each_from(live.bd.next_seq(), |ev| {
                 translator.prime(ev);
                 if stats::StatsAgg::is_stats_event(&ev.r#type) {
@@ -10210,7 +10202,10 @@ async fn driver_loop(
         {
             // 借用式扫描(iter() 是 owned 全展开,逐事件克隆)
             let mut has = false;
-            if let Ok(l) = inner.log.lock() {
+            // 恢复式取锁:中毒也取回原值扫描(此前 if let Ok 在中毒时把
+            // 「无权限事件」当成真,重复写入默认 preset)
+            {
+                let l = inner.log.lock_recover();
                 l.for_each(|e| {
                     if !has && (e.r#type == "sandbox/mode" || e.r#type == "permission/preset") {
                         has = true;
@@ -10290,7 +10285,10 @@ async fn driver_loop(
                 now_ms() as i64,
                 json!({ "id": inbox_id }),
             );
-            if let Ok(mut l) = inner.log.lock() {
+            // 恢复式取锁:中毒也取回原值落档(此前 if let Ok 在中毒时把
+            // 「已消费」标记静默丢弃——该收件箱条目重启后重投)
+            {
+                let mut l = inner.log.lock_recover();
                 let _ = l.append(ev);
             }
         }
@@ -10330,11 +10328,14 @@ async fn driver_loop(
                 .unwrap_or((None, None));
             let already_titled = host0.session_title(&session_id).is_some();
             if parent.is_none() && !already_titled {
-                let first_text = inner.log.lock().ok().and_then(|l| {
+                // 恢复式取锁:中毒也取回原值(此前 .ok() 把中毒当成「无首条
+                // 消息」,标题生成被跳过)
+                let first_text = {
+                    let l = inner.log.lock_recover();
                     l.iter()
                         .find(|e| e.r#type == "user/message")
                         .and_then(|e| e.data["content"].as_str().map(str::to_owned))
-                });
+                };
                 // 只对「首条 user 消息内容」触发生成(automatic 模式:首条
                 // prompt 触发;且消息文本非空)
                 if let Some(first_text) = first_text.filter(|t| !t.trim().is_empty()) {
@@ -10387,6 +10388,64 @@ async fn driver_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 把一把标准库互斥锁置为中毒(另起线程持锁 panic;中毒即静默)
+    fn poison<T: Send + 'static>(lock: &Arc<Mutex<T>>) {
+        let target = Arc::clone(lock);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let joined = std::thread::spawn(move || {
+            let _guard = target.lock().unwrap();
+            panic!("poison the mutex on purpose");
+        })
+        .join();
+        std::panic::set_hook(prev_hook);
+        assert!(joined.is_err(), "毒化线程应以 panic 收场");
+        assert!(lock.lock().is_err(), "锁应已中毒");
+    }
+
+    /// 锁恢复式回归锁(AGENTS.md §1):日志锁中毒后悬空 tool/call 修复
+    /// 仍落档——此前 `.ok()` 在中毒时静默跳过,悬空调用与未闭合回合
+    /// 留在日志里不修。
+    #[test]
+    fn poisoned_log_repair_dangling_calls_still_commits() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        {
+            let mut l = log.lock().unwrap();
+            for (ty, data) in [
+                ("turn/start", json!({})),
+                (
+                    "assistant/message",
+                    json!({
+                        "content": "",
+                        "tool_calls": [{ "id": "call-1", "name": "bash", "arguments": {} }],
+                    }),
+                ),
+                ("tool/call", json!({ "name": "bash", "arguments": {} })),
+            ] {
+                l.append(EventEnvelope::new(ty, 0, data)).unwrap();
+            }
+        }
+        poison(&log);
+        repair_dangling_calls(&log);
+        let types: Vec<String> = log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|ev| ev.r#type.clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "turn/start",
+                "assistant/message",
+                "tool/call",
+                "tool/result",
+                "turn/end",
+            ],
+            "锁中毒不得跳过悬空调用修复"
+        );
+    }
 
     /// 标题请求 header:思考档 off(辅助一次性调用,推理无人消费;
     /// 「off」表达层只对有思考开关的模型生效,其余 no-op)+ 零工具 +

@@ -14,6 +14,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::lock::LockRecover as _;
+
 /// 单条 git 子进程的超时
 const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -44,14 +46,15 @@ impl liuma_agent_loop::TurnTailSnapshotObj for GitTurnTail {
             match phase {
                 liuma_agent_loop::TurnTailPhase::Start => {
                     let got = baseline(&self.ws_root).await;
-                    if let Ok(mut b) = self.baseline.lock() {
-                        *b = got;
-                    }
+                    // 恢复式取锁:中毒也取回原值(此前 if let Ok 在中毒时
+                    // 丢弃基线,本回合变更层整段缺席)
+                    *self.baseline.lock_recover() = got;
                     None
                 }
                 liuma_agent_loop::TurnTailPhase::End => {
-                    // take 出基线后立即放锁(guard 不跨 await,future 须 Send)
-                    let mut base = self.baseline.lock().ok().and_then(|mut g| g.take());
+                    // take 出基线后立即放锁(guard 不跨 await,future 须 Send)。
+                    // 恢复式取锁:中毒也取回原值
+                    let mut base = self.baseline.lock_recover().take();
                     changes_payload(&self.ws_root, &mut base).await
                 }
             }
