@@ -773,540 +773,598 @@ impl TrajectoryFolder {
         }
     }
 
+    /// 事件分发:每种事件一个 `on_*` 方法(`audit/call` 再按 boundary /
+    /// operation 分四路)。新增事件 = 加一条臂和一个方法;未识别类型忽略
     fn feed_inner(&mut self, ev: &EventEnvelope) {
         match ev.r#type.as_str() {
-            "turn/start" => {
-                self.turn += 1;
-                self.step = 0;
-                self.turn_has_record = false;
-            }
-            "step/start" => self.step += 1,
-            "turn/end" => {
-                // 无结果调用冲刷 + 在途请求收口(取消/中断;旧批量在
-                // 日志尽头冲刷,按 seq 插回事件序位置两者同序)。
-                // take 后快照不再重复发占位
-                self.flush_pending_calls();
-                self.flush_fold_stash();
-                if let Some(open) = self.open_request.take() {
-                    let req = self.error_request(&open);
-                    self.push_request(req);
-                }
-            }
-            "user/message" => {
-                // 分流(trajectory-message-definitions 的
-                // `source.kind !== 'user'` → kind:'context'):真实用户消息
-                // 记 kind:"user";注入上下文(AGENTS.md/@session 等,content
-                // 可为字符串或块数组)记独立 CONTEXT 行。注入行是用户回合的
-                // 上下文注入口,不顶替 Turn 标签(不置 turn_has_record)。
-                let source_kind = ev.data["source"]["kind"].as_str().unwrap_or("user");
-                let inject = source_kind != "user";
-                let text = if inject {
-                    content_text_of(&ev.data["content"])
-                } else {
-                    ev.data["content"].as_str().unwrap_or_default().to_string()
-                };
-                self.stage_record(TrajectoryRecord {
-                    index: 0,
-                    seq: ev.seq,
-                    kind: if inject { "context" } else { "user" }.into(),
-                    turn: Some(self.turn),
-                    group: "Message".into(),
-                    turn_start: !inject && !self.turn_has_record && self.turn > 0,
-                    text: one_line(&text, 200),
-                    result: None,
-                    is_error: false,
-                    time_seconds: None,
-                    started_at: Some(ev.time),
-                    request_number: None,
-                    input: None,
-                    output: None,
-                    think: None,
-                    ttft_ms: None,
-                    payload: if text.is_empty() { None } else { Some(text) },
-                    output_detail: None,
-                    thinking_detail: None,
-                    system_prompt: None,
-                    tools_catalog: None,
-                    schema_detail: None,
-                    // 注入行带 source 染色(真用户消息无)
-                    source: inject.then(|| ev.data["source"].clone()),
-                    decision: None,
-                    fold: None,
-                });
-                if !inject {
-                    self.turn_has_record = true;
-                }
-            }
-            "assistant/reasoning" => {
-                if let Some(text) = ev.data["text"].as_str() {
-                    self.step_reasoning.push_str(text);
-                }
-            }
-            "audit/call" => {
-                let boundary = ev.data["boundary"].as_str().unwrap_or_default();
-                let operation = ev.data["operation"].as_str().unwrap_or_default();
-                let detail = &ev.data["detail"];
-                // 审计完成记录:时长键值入表;若对应工具记录已入表
-                // (result 先于审计完成的罕见序),就地补写时长
-                if boundary == "tool"
-                    && let Some(call) = detail["call"].as_u64()
-                    && let Some(ms) = detail["durationMs"].as_i64()
-                {
-                    self.tool_duration.insert(call, ms);
-                    if let Some(rec) = self
-                        .records
-                        .iter_mut()
-                        .find(|r| r.kind == "tool" && r.seq == call)
-                    {
-                        rec.time_seconds = Some(ms as f64 / 1000.0);
-                        let rec = rec.clone();
-                        self.dirty.records.push(rec);
-                    }
-                }
-                if boundary == "llm" && operation == "compaction" {
-                    // 折叠开始:暂存审计事实(摘要到达时合成台账行)。
-                    // 上一次折叠若有残留(失败未冲刷),先兜底出账
-                    self.flush_fold_stash();
-                    self.fold_stash = Some(FoldStash {
-                        audit: Some(detail.clone()),
-                        started_at: ev.time,
-                        decision: None,
-                    });
-                }
-                if boundary == "llm" && operation == "request" {
-                    // 新请求:#N + 信封变更检测(SYSTEM 记录)。
-                    // 全量快照在场 → 深比对;否则退化字符数比对(老日志)
-                    self.request_no += 1;
-                    let model = detail["model"].as_str().unwrap_or_default().to_string();
-                    let system_chars = detail["systemChars"].as_u64().unwrap_or(0);
-                    let tools_chars = detail["toolsChars"].as_u64().unwrap_or(0);
-                    let full_system = detail["systemPrompt"].as_str().map(String::from);
-                    let full_tools = detail["tools"].as_array().cloned();
-                    let full = full_system.clone().zip(full_tools.clone());
-                    let (system_changed, tools_changed) = match (&self.last_envelope, &full) {
-                        (Some(Envelope::Full(pm, ps, pt)), Some((s, t))) => {
-                            (pm != &model || ps != s, pt != t)
-                        }
-                        (Some(Envelope::Chars(pm, sc, tc)), None) => {
-                            (pm != &model || *sc != system_chars, *tc != tools_chars)
-                        }
-                        // 已落全量快照后事件缺快照 = 引擎判未变更而省略
-                        (Some(Envelope::Full(_, _, _)), None) => (false, false),
-                        (None, _) => (true, true),
-                        // 形态混用(升级前后事件同日志):保守视为变更
-                        (Some(Envelope::Chars(_, _, _)), Some(_)) => (true, true),
-                    };
-                    let label = match &self.last_envelope {
-                        None => "Initial System Prompt",
-                        Some(_) if system_changed || tools_changed => {
-                            match (system_changed, tools_changed) {
-                                (true, true) => "System Prompt and Tools Updated",
-                                (true, false) => "System Prompt Updated",
-                                _ => "Tools Updated",
-                            }
-                        }
-                        Some(_) => "",
-                    };
-                    if !label.is_empty() {
-                        let rec = TrajectoryRecord {
-                            index: 0,
-                            seq: ev.seq,
-                            kind: "system".into(),
-                            // 置顶记录独立于轮(事件时序晚于首条用户消息,
-                            // 但语义上在第一轮之前,不挂角标/分组);
-                            // 更新类记录归属发生轮
-                            turn: if self.turn == 0 || label == "Initial System Prompt" {
-                                None
-                            } else {
-                                Some(self.turn)
-                            },
-                            group: "Message".into(),
-                            turn_start: false,
-                            text: label.into(),
-                            result: None,
-                            is_error: false,
-                            time_seconds: Some(0.0),
-                            started_at: Some(ev.time),
-                            request_number: None,
-                            input: None,
-                            output: None,
-                            think: None,
-                            ttft_ms: None,
-                            payload: Some(format!(
-                                "Model {model} · system {system_chars} chars · tools {tools_chars} chars"
-                            )),
-                            output_detail: None,
-                            thinking_detail: None,
-                            system_prompt: full_system.clone(),
-                            tools_catalog: full_tools.clone(),
-                            schema_detail: None,
-                            source: None,
-                            decision: None,
-                            fold: None,
-                        };
-                        if label == "Initial System Prompt" {
-                            // 置顶(Initial System Prompt 事件时序上
-                            // 晚于首条用户消息,
-                            // 显示层钉在台账首位;Turn 标签仍归属用户行)。
-                            // 插队首 + 全量重编号,脏缓冲全量重发
-                            self.records.insert(0, rec);
-                            let base = self.base_index;
-                            for (i, r) in self.records.iter_mut().enumerate() {
-                                r.index = base + i as u64 + 1;
-                            }
-                            self.dirty.records = self.records.clone();
-                        } else {
-                            self.stage_record(rec);
-                        }
-                        if self.turn > 0 {
-                            self.turn_has_record = true;
-                        }
-                    }
-                    if let Some((s, t)) = &full {
-                        self.last_envelope =
-                            Some(Envelope::Full(model.clone(), s.clone(), t.clone()));
-                        self.current_tools = t.clone();
-                    } else {
-                        self.last_envelope =
-                            Some(Envelope::Chars(model.clone(), system_chars, tools_chars));
-                    }
-                    self.open_request = Some(OpenRequest {
-                        number: self.request_no,
-                        start_ts: ev.time,
-                        reasoning_effort: detail["reasoningEffort"].as_str().map(String::from),
-                        model,
-                    });
-                } else if boundary == "llm" && operation == "request-done" {
-                    // 完成请求:usage + 时长,附着到本步 assistant/message。
-                    // 工具数读当前步计数(本步工具调用晚于 request-done,
-                    // 到达时经 tool/call 臂就地回填)
-                    let Some(open) = self.open_request.take() else {
-                        return;
-                    };
-                    let duration_ms = detail["durationMs"].as_i64().unwrap_or(0);
-                    let usage = if detail["usage"].is_null() {
-                        None
-                    } else {
-                        Some(TrajectoryUsage::from_usage_json(&detail["usage"]))
-                    };
-                    let ttft_ms = detail["usage"]["ttftMs"].as_i64();
-                    if let Some(u) = &usage {
-                        self.cumulative.add(u);
-                    }
-                    let cumulative = self.cumulative;
-                    let req = TrajectoryRequest {
-                        number: open.number,
-                        turn: self.turn,
-                        step: self.step,
-                        model: open.model,
-                        provider: String::new(),
-                        reasoning_effort: open.reasoning_effort,
-                        status: "complete".into(),
-                        started_at: open.start_ts,
-                        completed_at: ev.time,
-                        duration_ms,
-                        ttft_ms,
-                        usage,
-                        cumulative,
-                        tool_calls: self
-                            .tools_by_step
-                            .get(&(self.turn, self.step))
-                            .copied()
-                            .unwrap_or(0),
-                    };
-                    self.push_request(req);
-                    self.pending_metrics = Some(RequestMetrics {
-                        number: open.number,
-                        start_ts: open.start_ts,
-                        duration_ms,
-                        ttft_ms,
-                        usage,
-                    });
-                }
-            }
-            "assistant/message" => {
-                let content = ev.data["content"].as_str().unwrap_or_default();
-                let tool_calls = ev.data["tool_calls"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let m = self.pending_metrics.take();
-                let reasoning = std::mem::take(&mut self.step_reasoning);
-                let text = if content.trim().is_empty() && !tool_calls.is_empty() {
-                    "(tool call only)".to_string()
-                } else {
-                    one_line(content, 200)
-                };
-                self.stage_record(TrajectoryRecord {
-                    index: 0,
-                    seq: ev.seq,
-                    kind: "message".into(),
-                    turn: if self.turn == 0 {
-                        None
-                    } else {
-                        Some(self.turn)
-                    },
-                    group: format!("Step {}", self.step.max(1)),
-                    turn_start: !self.turn_has_record && self.turn > 0,
-                    text,
-                    result: None,
-                    is_error: false,
-                    time_seconds: m.as_ref().map(|m| m.duration_ms as f64 / 1000.0),
-                    started_at: m.as_ref().map(|m| m.start_ts),
-                    request_number: m.as_ref().map(|m| m.number),
-                    input: m.as_ref().and_then(|m| m.usage.map(|u| u.input)),
-                    output: m.as_ref().and_then(|m| m.usage.map(|u| u.output)),
-                    think: m.as_ref().and_then(|m| m.usage.map(|u| u.reasoning)),
-                    ttft_ms: m.as_ref().and_then(|m| m.ttft_ms),
-                    payload: None,
-                    output_detail: if content.is_empty() {
-                        None
-                    } else {
-                        Some(content.to_string())
-                    },
-                    thinking_detail: if reasoning.is_empty() {
-                        None
-                    } else {
-                        Some(reasoning)
-                    },
-                    system_prompt: None,
-                    tools_catalog: None,
-                    schema_detail: None,
-                    source: None,
-                    decision: None,
-                    fold: None,
-                });
-                if self.turn > 0 {
-                    self.turn_has_record = true;
-                }
-            }
-            "tool/call" => {
-                let name = ev.data["name"].as_str().unwrap_or_default().to_string();
-                let (args_json, args_pretty) = normalize_tool_args(&ev.data["arguments"]);
-                let record = TrajectoryRecord {
-                    // index 占位:配对入表时按事件序定(显示序不变式)
-                    index: 0,
-                    seq: ev.seq,
-                    kind: "tool".into(),
-                    turn: if self.turn == 0 {
-                        None
-                    } else {
-                        Some(self.turn)
-                    },
-                    group: format!("Step {}", self.step.max(1)),
-                    turn_start: false,
-                    text: format!("{name} {args_json}"),
-                    result: None,
-                    is_error: false,
-                    // 时长在 result 配对时附着(晚到的审计完成就地补写)
-                    time_seconds: None,
-                    started_at: Some(ev.time),
-                    request_number: None,
-                    input: None,
-                    output: None,
-                    think: None,
-                    ttft_ms: None,
-                    payload: Some(args_pretty),
-                    output_detail: None,
-                    thinking_detail: None,
-                    system_prompt: None,
-                    tools_catalog: None,
-                    schema_detail: tool_schema(self, &name),
-                    source: None,
-                    // 守卫 receipt 在 result 之前到达,此时本记录还在
-                    // pending_calls 里 → 就地附着(见 decision 字段文档)
-                    decision: None,
-                    fold: None,
-                };
-                *self
-                    .tools_by_step
-                    .entry((self.turn, self.step))
-                    .or_insert(0) += 1;
-                // 每请求工具数就地回填(旧批量尾部回填;事件序保证本步
-                // 请求已入表,重试同 (turn,step) 的多个请求一并更新)
-                let calls = self
-                    .tools_by_step
-                    .get(&(self.turn, self.step))
-                    .copied()
-                    .unwrap_or(0);
-                for req in self.requests.iter_mut() {
-                    if req.turn == self.turn && req.step == self.step {
-                        req.tool_calls = calls;
-                        let req = req.clone();
-                        self.dirty.requests.push(req);
-                    }
-                }
-                self.pending_calls.push((ev.seq, record));
-                if self.turn > 0 {
-                    self.turn_has_record = true;
-                }
-            }
-            "tool/result" => {
-                // 配对:等待中的 tool/call(同 seq)→ 补结果与失败态
-                let call_seq = ev.data["call"].as_u64().unwrap_or(0);
-                if let Some(pos) = self.pending_calls.iter().position(|(s, _)| *s == call_seq) {
-                    let (_, mut record) = self.pending_calls.remove(pos);
-                    let output = ev.data["output"].as_str().unwrap_or_default();
-                    record.result = Some(if output.trim().is_empty() {
-                        "No output".into()
-                    } else {
-                        one_line(output, 160)
-                    });
-                    record.is_error = !ev.data["success"].as_bool().unwrap_or(true);
-                    record.output_detail = if output.is_empty() {
-                        None
-                    } else {
-                        Some(output.to_string())
-                    };
-                    // 时长配对附着(审计完成事件通常先于 result)
-                    record.time_seconds = self
-                        .tool_duration
-                        .get(&call_seq)
-                        .map(|ms| *ms as f64 / 1000.0);
-                    self.insert_record_ordered(record);
-                }
-            }
-            // 决策 receipt:asked 开记录、answered 以 id 配对收口
-            // (与 tool/call·tool/result 同款配对)。落位见
-            // [`TrajectoryRecord::decision`] 的规则说明。
-            "decision/asked" => {
-                let rec = DecisionRecord {
-                    id: ev.data["id"].as_str().unwrap_or_default().to_string(),
-                    scenario: ev.data["scenario"].as_str().unwrap_or_default().to_string(),
-                    model: ev.data["model"].as_str().unwrap_or_default().to_string(),
-                    questions: ev.data["questions"]
-                        .as_array()
-                        .map(|qs| {
-                            qs.iter()
-                                .filter_map(|q| q["id"].as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    state_digest: ev.data["stateDigest"].as_str().map(String::from),
-                    answers: None,
-                    error: None,
-                    duration_ms: 0,
-                    pruned: None,
-                };
-                // 折叠期裁定:挂到同一次折叠的 compacted 行上(摘要到达时
-                // 合成),不独立成行。暂存不在场(收据先于审计到达/旧日志)
-                // 则照常独立成行——receipt 是对外承诺,不丢
-                if rec.scenario == STAGE_FOLD
-                    && let Some(stash) = self.fold_stash.as_mut()
-                {
-                    stash.decision = Some((ev.seq, ev.time, rec));
-                } else {
-                    self.place_decision(ev, rec);
-                }
-            }
-            // 裁定的实际效果(仅 enforce 分支落档):修剪条数补进**对应
-            // 阶段**那条裁决——它是本场景的收尾量,单看 receipt 无从知道
-            // shadow 观察与 enforce 生效的区别。按 stage 分流:折叠期裁定
-            // 与上下文裁判是两个场景,记混等于台账撒谎
-            "decision/pruned" => {
-                // 空清单 / 缺 pruned 字段:无收尾量可补(不新开记录)
-                if let Some(items) = ev.data["pruned"].as_array().filter(|i| !i.is_empty()) {
-                    let stage = items
-                        .first()
-                        .and_then(|p| p["stage"].as_str())
-                        .unwrap_or(STAGE_CONTEXT);
-                    if stage == STAGE_FOLD {
-                        // 折叠期裁定还没有台账行:补记进暂存,摘要到达时随行出账
-                        if let Some((_, _, rec)) =
-                            self.fold_stash.as_mut().and_then(|s| s.decision.as_mut())
-                        {
-                            rec.pruned = Some(items.len() as u64);
-                        } else {
-                            self.settle_pruned(items.len() as u64, stage);
-                        }
-                    } else {
-                        self.settle_pruned(items.len() as u64, stage);
-                    }
-                }
-            }
-            "decision/answered" => {
-                let id = ev.data["id"].as_str().unwrap_or_default();
-                let ok = ev.data["ok"].as_bool().unwrap_or(false);
-                let answers = ok
-                    .then(|| ev.data.get("answers").filter(|a| !a.is_null()).cloned())
-                    .flatten();
-                let error = (!ok).then(|| {
-                    ev.data["error"]
-                        .as_str()
-                        .unwrap_or("decision failed")
-                        .to_string()
-                });
-                let duration_ms = ev.data["durationMs"].as_i64().unwrap_or(0);
-                // 暂存中的折叠裁决优先收口(它还没有台账行)
-                let stashed = self
-                    .fold_stash
-                    .as_mut()
-                    .and_then(|s| s.decision.as_mut())
-                    .filter(|(_, _, d)| d.id == id);
-                match stashed {
-                    Some((_, _, d)) => {
-                        d.answers = answers;
-                        d.error = error;
-                        d.duration_ms = duration_ms;
-                    }
-                    None => self.settle_decision(id, answers, error, duration_ms),
-                }
-            }
-            // 折叠终局 failed:摘要不会来了(自动路径失败是静默的 Skipped)
-            // ——暂存兜底出账,收据不悬置到下一次折叠或 turn 结束
-            "compaction/progress" => {
-                if ev.data["phase"].as_str() == Some("failed") {
-                    self.flush_fold_stash();
-                }
-            }
-            "compaction/summary" => {
-                let summary = ev.data["summary"].as_str().unwrap_or_default();
-                let (fold, decision, elapsed) = self.compose_fold(ev);
-                self.stage_record(TrajectoryRecord {
-                    index: 0,
-                    seq: ev.seq,
-                    kind: "compacted".into(),
-                    turn: if self.turn == 0 {
-                        None
-                    } else {
-                        Some(self.turn)
-                    },
-                    group: "Message".into(),
-                    turn_start: !self.turn_has_record && self.turn > 0,
-                    text: if summary.trim().is_empty() {
-                        "Context compacted".into()
-                    } else {
-                        one_line(summary, 200)
-                    },
-                    result: None,
-                    is_error: false,
-                    // 本次折叠耗时(审计 → 摘要;审计缺席 = 未知)
-                    time_seconds: elapsed,
-                    started_at: Some(ev.time),
-                    request_number: None,
-                    input: None,
-                    output: None,
-                    think: None,
-                    ttft_ms: None,
-                    payload: None,
-                    output_detail: if summary.is_empty() {
-                        None
-                    } else {
-                        Some(summary.to_string())
-                    },
-                    thinking_detail: None,
-                    system_prompt: None,
-                    tools_catalog: None,
-                    schema_detail: None,
-                    source: None,
-                    decision,
-                    fold,
-                });
-                if self.turn > 0 {
-                    self.turn_has_record = true;
-                }
-            }
+            "turn/start" => self.on_turn_start(),
+            "step/start" => self.on_step_start(),
+            "turn/end" => self.on_turn_end(),
+            "user/message" => self.on_user_message(ev),
+            "assistant/reasoning" => self.on_assistant_reasoning(ev),
+            "audit/call" => self.on_audit_call(ev),
+            "assistant/message" => self.on_assistant_message(ev),
+            "tool/call" => self.on_tool_call(ev),
+            "tool/result" => self.on_tool_result(ev),
+            "decision/asked" => self.on_decision_asked(ev),
+            "decision/pruned" => self.on_decision_pruned(ev),
+            "decision/answered" => self.on_decision_answered(ev),
+            "compaction/progress" => self.on_compaction_progress(ev),
+            "compaction/summary" => self.on_compaction_summary(ev),
             _ => {}
+        }
+    }
+
+    /// audit/call:四路互斥判别——工具完成时长、折叠开始、新请求、请求
+    /// 完成;判定顺序固定,同一事件只落一路
+    fn on_audit_call(&mut self, ev: &EventEnvelope) {
+        let boundary = ev.data["boundary"].as_str().unwrap_or_default();
+        let operation = ev.data["operation"].as_str().unwrap_or_default();
+        if boundary == "tool"
+            && let Some(call) = ev.data["detail"]["call"].as_u64()
+            && let Some(ms) = ev.data["detail"]["durationMs"].as_i64()
+        {
+            self.record_tool_duration(call, ms);
+        }
+        if boundary == "llm" && operation == "compaction" {
+            self.open_fold(ev);
+        }
+        if boundary == "llm" && operation == "request" {
+            self.on_audit_request(ev);
+        } else if boundary == "llm" && operation == "request-done" {
+            self.on_audit_request_done(ev);
+        }
+    }
+
+    /// 审计完成记录:时长键值入表;若对应工具记录已入表
+    /// (result 先于审计完成的罕见序),就地补写时长
+    fn record_tool_duration(&mut self, call: u64, ms: i64) {
+        self.tool_duration.insert(call, ms);
+        if let Some(rec) = self
+            .records
+            .iter_mut()
+            .find(|r| r.kind == "tool" && r.seq == call)
+        {
+            rec.time_seconds = Some(ms as f64 / 1000.0);
+            let rec = rec.clone();
+            self.dirty.records.push(rec);
+        }
+    }
+
+    /// 折叠开始:暂存审计事实(摘要到达时合成台账行)。
+    /// 上一次折叠若有残留(失败未冲刷),先兜底出账
+    fn open_fold(&mut self, ev: &EventEnvelope) {
+        self.flush_fold_stash();
+        self.fold_stash = Some(FoldStash {
+            audit: Some(ev.data["detail"].clone()),
+            started_at: ev.time,
+            decision: None,
+        });
+    }
+
+    /// 新请求:#N + 信封变更检测(SYSTEM 记录)。
+    /// 全量快照在场 → 深比对;否则退化字符数比对(老日志)
+    fn on_audit_request(&mut self, ev: &EventEnvelope) {
+        let detail = &ev.data["detail"];
+        self.request_no += 1;
+        let model = detail["model"].as_str().unwrap_or_default().to_string();
+        let system_chars = detail["systemChars"].as_u64().unwrap_or(0);
+        let tools_chars = detail["toolsChars"].as_u64().unwrap_or(0);
+        let full_system = detail["systemPrompt"].as_str().map(String::from);
+        let full_tools = detail["tools"].as_array().cloned();
+        let full = full_system.clone().zip(full_tools.clone());
+        let (system_changed, tools_changed) = match (&self.last_envelope, &full) {
+            (Some(Envelope::Full(pm, ps, pt)), Some((s, t))) => (pm != &model || ps != s, pt != t),
+            (Some(Envelope::Chars(pm, sc, tc)), None) => {
+                (pm != &model || *sc != system_chars, *tc != tools_chars)
+            }
+            // 已落全量快照后事件缺快照 = 引擎判未变更而省略
+            (Some(Envelope::Full(_, _, _)), None) => (false, false),
+            (None, _) => (true, true),
+            // 形态混用(升级前后事件同日志):保守视为变更
+            (Some(Envelope::Chars(_, _, _)), Some(_)) => (true, true),
+        };
+        let label = match &self.last_envelope {
+            None => "Initial System Prompt",
+            Some(_) if system_changed || tools_changed => match (system_changed, tools_changed) {
+                (true, true) => "System Prompt and Tools Updated",
+                (true, false) => "System Prompt Updated",
+                _ => "Tools Updated",
+            },
+            Some(_) => "",
+        };
+        if !label.is_empty() {
+            let rec = TrajectoryRecord {
+                index: 0,
+                seq: ev.seq,
+                kind: "system".into(),
+                // 置顶记录独立于轮(事件时序晚于首条用户消息,
+                // 但语义上在第一轮之前,不挂角标/分组);
+                // 更新类记录归属发生轮
+                turn: if self.turn == 0 || label == "Initial System Prompt" {
+                    None
+                } else {
+                    Some(self.turn)
+                },
+                group: "Message".into(),
+                turn_start: false,
+                text: label.into(),
+                result: None,
+                is_error: false,
+                time_seconds: Some(0.0),
+                started_at: Some(ev.time),
+                request_number: None,
+                input: None,
+                output: None,
+                think: None,
+                ttft_ms: None,
+                payload: Some(format!(
+                    "Model {model} · system {system_chars} chars · tools {tools_chars} chars"
+                )),
+                output_detail: None,
+                thinking_detail: None,
+                system_prompt: full_system.clone(),
+                tools_catalog: full_tools.clone(),
+                schema_detail: None,
+                source: None,
+                decision: None,
+                fold: None,
+            };
+            if label == "Initial System Prompt" {
+                // 置顶(Initial System Prompt 事件时序上
+                // 晚于首条用户消息,
+                // 显示层钉在台账首位;Turn 标签仍归属用户行)。
+                // 插队首 + 全量重编号,脏缓冲全量重发
+                self.records.insert(0, rec);
+                let base = self.base_index;
+                for (i, r) in self.records.iter_mut().enumerate() {
+                    r.index = base + i as u64 + 1;
+                }
+                self.dirty.records = self.records.clone();
+            } else {
+                self.stage_record(rec);
+            }
+            if self.turn > 0 {
+                self.turn_has_record = true;
+            }
+        }
+        if let Some((s, t)) = &full {
+            self.last_envelope = Some(Envelope::Full(model.clone(), s.clone(), t.clone()));
+            self.current_tools = t.clone();
+        } else {
+            self.last_envelope = Some(Envelope::Chars(model.clone(), system_chars, tools_chars));
+        }
+        self.open_request = Some(OpenRequest {
+            number: self.request_no,
+            start_ts: ev.time,
+            reasoning_effort: detail["reasoningEffort"].as_str().map(String::from),
+            model,
+        });
+    }
+
+    /// 完成请求:usage + 时长,附着到本步 assistant/message。
+    /// 工具数读当前步计数(本步工具调用晚于 request-done,
+    /// 到达时经 tool/call 臂就地回填)
+    fn on_audit_request_done(&mut self, ev: &EventEnvelope) {
+        let detail = &ev.data["detail"];
+        let Some(open) = self.open_request.take() else {
+            return;
+        };
+        let duration_ms = detail["durationMs"].as_i64().unwrap_or(0);
+        let usage = if detail["usage"].is_null() {
+            None
+        } else {
+            Some(TrajectoryUsage::from_usage_json(&detail["usage"]))
+        };
+        let ttft_ms = detail["usage"]["ttftMs"].as_i64();
+        if let Some(u) = &usage {
+            self.cumulative.add(u);
+        }
+        let cumulative = self.cumulative;
+        let req = TrajectoryRequest {
+            number: open.number,
+            turn: self.turn,
+            step: self.step,
+            model: open.model,
+            provider: String::new(),
+            reasoning_effort: open.reasoning_effort,
+            status: "complete".into(),
+            started_at: open.start_ts,
+            completed_at: ev.time,
+            duration_ms,
+            ttft_ms,
+            usage,
+            cumulative,
+            tool_calls: self
+                .tools_by_step
+                .get(&(self.turn, self.step))
+                .copied()
+                .unwrap_or(0),
+        };
+        self.push_request(req);
+        self.pending_metrics = Some(RequestMetrics {
+            number: open.number,
+            start_ts: open.start_ts,
+            duration_ms,
+            ttft_ms,
+            usage,
+        });
+    }
+
+    /// turn/start:轮号 + 1,步号与「本轮已出记录」复位
+    fn on_turn_start(&mut self) {
+        self.turn += 1;
+        self.step = 0;
+        self.turn_has_record = false;
+    }
+
+    /// step/start:步号 + 1
+    fn on_step_start(&mut self) {
+        self.step += 1;
+    }
+
+    /// turn/end:无结果调用与折叠暂存冲刷,在途请求收口为 error 占位
+    fn on_turn_end(&mut self) {
+        // 无结果调用冲刷 + 在途请求收口(取消/中断;旧批量在
+        // 日志尽头冲刷,按 seq 插回事件序位置两者同序)。
+        // take 后快照不再重复发占位
+        self.flush_pending_calls();
+        self.flush_fold_stash();
+        if let Some(open) = self.open_request.take() {
+            let req = self.error_request(&open);
+            self.push_request(req);
+        }
+    }
+
+    /// user/message:真实用户消息记 user 行并认领本轮首记录;注入上下文
+    /// (`source.kind` 非 user)记独立 CONTEXT 行,不顶替 Turn 标签
+    fn on_user_message(&mut self, ev: &EventEnvelope) {
+        // 分流(trajectory-message-definitions 的
+        // `source.kind !== 'user'` → kind:'context'):真实用户消息
+        // 记 kind:"user";注入上下文(AGENTS.md/@session 等,content
+        // 可为字符串或块数组)记独立 CONTEXT 行。注入行是用户回合的
+        // 上下文注入口,不顶替 Turn 标签(不置 turn_has_record)。
+        let source_kind = ev.data["source"]["kind"].as_str().unwrap_or("user");
+        let inject = source_kind != "user";
+        let text = if inject {
+            content_text_of(&ev.data["content"])
+        } else {
+            ev.data["content"].as_str().unwrap_or_default().to_string()
+        };
+        self.stage_record(TrajectoryRecord {
+            index: 0,
+            seq: ev.seq,
+            kind: if inject { "context" } else { "user" }.into(),
+            turn: Some(self.turn),
+            group: "Message".into(),
+            turn_start: !inject && !self.turn_has_record && self.turn > 0,
+            text: one_line(&text, 200),
+            result: None,
+            is_error: false,
+            time_seconds: None,
+            started_at: Some(ev.time),
+            request_number: None,
+            input: None,
+            output: None,
+            think: None,
+            ttft_ms: None,
+            payload: if text.is_empty() { None } else { Some(text) },
+            output_detail: None,
+            thinking_detail: None,
+            system_prompt: None,
+            tools_catalog: None,
+            schema_detail: None,
+            // 注入行带 source 染色(真用户消息无)
+            source: inject.then(|| ev.data["source"].clone()),
+            decision: None,
+            fold: None,
+        });
+        if !inject {
+            self.turn_has_record = true;
+        }
+    }
+
+    /// assistant/reasoning:本步推理文本累积(随 assistant/message 落
+    /// thinking_detail)
+    fn on_assistant_reasoning(&mut self, ev: &EventEnvelope) {
+        if let Some(text) = ev.data["text"].as_str() {
+            self.step_reasoning.push_str(text);
+        }
+    }
+
+    /// assistant/message:本步回复行,附着刚完成请求的指标与本步推理文本
+    fn on_assistant_message(&mut self, ev: &EventEnvelope) {
+        let content = ev.data["content"].as_str().unwrap_or_default();
+        let tool_calls = ev.data["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let m = self.pending_metrics.take();
+        let reasoning = std::mem::take(&mut self.step_reasoning);
+        let text = if content.trim().is_empty() && !tool_calls.is_empty() {
+            "(tool call only)".to_string()
+        } else {
+            one_line(content, 200)
+        };
+        self.stage_record(TrajectoryRecord {
+            index: 0,
+            seq: ev.seq,
+            kind: "message".into(),
+            turn: if self.turn == 0 {
+                None
+            } else {
+                Some(self.turn)
+            },
+            group: format!("Step {}", self.step.max(1)),
+            turn_start: !self.turn_has_record && self.turn > 0,
+            text,
+            result: None,
+            is_error: false,
+            time_seconds: m.as_ref().map(|m| m.duration_ms as f64 / 1000.0),
+            started_at: m.as_ref().map(|m| m.start_ts),
+            request_number: m.as_ref().map(|m| m.number),
+            input: m.as_ref().and_then(|m| m.usage.map(|u| u.input)),
+            output: m.as_ref().and_then(|m| m.usage.map(|u| u.output)),
+            think: m.as_ref().and_then(|m| m.usage.map(|u| u.reasoning)),
+            ttft_ms: m.as_ref().and_then(|m| m.ttft_ms),
+            payload: None,
+            output_detail: if content.is_empty() {
+                None
+            } else {
+                Some(content.to_string())
+            },
+            thinking_detail: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            system_prompt: None,
+            tools_catalog: None,
+            schema_detail: None,
+            source: None,
+            decision: None,
+            fold: None,
+        });
+        if self.turn > 0 {
+            self.turn_has_record = true;
+        }
+    }
+
+    /// tool/call:记录入 pending 等结果;本步工具计数就地回填同 (turn, step) 的各请求
+    fn on_tool_call(&mut self, ev: &EventEnvelope) {
+        let name = ev.data["name"].as_str().unwrap_or_default().to_string();
+        let (args_json, args_pretty) = normalize_tool_args(&ev.data["arguments"]);
+        let record = TrajectoryRecord {
+            // index 占位:配对入表时按事件序定(显示序不变式)
+            index: 0,
+            seq: ev.seq,
+            kind: "tool".into(),
+            turn: if self.turn == 0 {
+                None
+            } else {
+                Some(self.turn)
+            },
+            group: format!("Step {}", self.step.max(1)),
+            turn_start: false,
+            text: format!("{name} {args_json}"),
+            result: None,
+            is_error: false,
+            // 时长在 result 配对时附着(晚到的审计完成就地补写)
+            time_seconds: None,
+            started_at: Some(ev.time),
+            request_number: None,
+            input: None,
+            output: None,
+            think: None,
+            ttft_ms: None,
+            payload: Some(args_pretty),
+            output_detail: None,
+            thinking_detail: None,
+            system_prompt: None,
+            tools_catalog: None,
+            schema_detail: tool_schema(self, &name),
+            source: None,
+            // 守卫 receipt 在 result 之前到达,此时本记录还在
+            // pending_calls 里 → 就地附着(见 decision 字段文档)
+            decision: None,
+            fold: None,
+        };
+        *self
+            .tools_by_step
+            .entry((self.turn, self.step))
+            .or_insert(0) += 1;
+        // 每请求工具数就地回填(旧批量尾部回填;事件序保证本步
+        // 请求已入表,重试同 (turn,step) 的多个请求一并更新)
+        let calls = self
+            .tools_by_step
+            .get(&(self.turn, self.step))
+            .copied()
+            .unwrap_or(0);
+        for req in self.requests.iter_mut() {
+            if req.turn == self.turn && req.step == self.step {
+                req.tool_calls = calls;
+                let req = req.clone();
+                self.dirty.requests.push(req);
+            }
+        }
+        self.pending_calls.push((ev.seq, record));
+        if self.turn > 0 {
+            self.turn_has_record = true;
+        }
+    }
+
+    /// tool/result:与等待中的 tool/call(同 seq)配对,补结果 / 失败态 / 时长
+    fn on_tool_result(&mut self, ev: &EventEnvelope) {
+        // 配对:等待中的 tool/call(同 seq)→ 补结果与失败态
+        let call_seq = ev.data["call"].as_u64().unwrap_or(0);
+        if let Some(pos) = self.pending_calls.iter().position(|(s, _)| *s == call_seq) {
+            let (_, mut record) = self.pending_calls.remove(pos);
+            let output = ev.data["output"].as_str().unwrap_or_default();
+            record.result = Some(if output.trim().is_empty() {
+                "No output".into()
+            } else {
+                one_line(output, 160)
+            });
+            record.is_error = !ev.data["success"].as_bool().unwrap_or(true);
+            record.output_detail = if output.is_empty() {
+                None
+            } else {
+                Some(output.to_string())
+            };
+            // 时长配对附着(审计完成事件通常先于 result)
+            record.time_seconds = self
+                .tool_duration
+                .get(&call_seq)
+                .map(|ms| *ms as f64 / 1000.0);
+            self.insert_record_ordered(record);
+        }
+    }
+
+    /// 决策 receipt:asked 开记录、answered 以 id 配对收口
+    /// (与 tool/call·tool/result 同款配对)。落位见
+    /// [`TrajectoryRecord::decision`] 的规则说明。
+    fn on_decision_asked(&mut self, ev: &EventEnvelope) {
+        let rec = DecisionRecord {
+            id: ev.data["id"].as_str().unwrap_or_default().to_string(),
+            scenario: ev.data["scenario"].as_str().unwrap_or_default().to_string(),
+            model: ev.data["model"].as_str().unwrap_or_default().to_string(),
+            questions: ev.data["questions"]
+                .as_array()
+                .map(|qs| {
+                    qs.iter()
+                        .filter_map(|q| q["id"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            state_digest: ev.data["stateDigest"].as_str().map(String::from),
+            answers: None,
+            error: None,
+            duration_ms: 0,
+            pruned: None,
+        };
+        // 折叠期裁定:挂到同一次折叠的 compacted 行上(摘要到达时
+        // 合成),不独立成行。暂存不在场(收据先于审计到达/旧日志)
+        // 则照常独立成行——receipt 是对外承诺,不丢
+        if rec.scenario == STAGE_FOLD
+            && let Some(stash) = self.fold_stash.as_mut()
+        {
+            stash.decision = Some((ev.seq, ev.time, rec));
+        } else {
+            self.place_decision(ev, rec);
+        }
+    }
+
+    /// 裁定的实际效果(仅 enforce 分支落档):修剪条数补进**对应
+    /// 阶段**那条裁决——它是本场景的收尾量,单看 receipt 无从知道
+    /// shadow 观察与 enforce 生效的区别。按 stage 分流:折叠期裁定
+    /// 与上下文裁判是两个场景,记混等于台账撒谎
+    fn on_decision_pruned(&mut self, ev: &EventEnvelope) {
+        // 空清单 / 缺 pruned 字段:无收尾量可补(不新开记录)
+        if let Some(items) = ev.data["pruned"].as_array().filter(|i| !i.is_empty()) {
+            let stage = items
+                .first()
+                .and_then(|p| p["stage"].as_str())
+                .unwrap_or(STAGE_CONTEXT);
+            if stage == STAGE_FOLD {
+                // 折叠期裁定还没有台账行:补记进暂存,摘要到达时随行出账
+                if let Some((_, _, rec)) =
+                    self.fold_stash.as_mut().and_then(|s| s.decision.as_mut())
+                {
+                    rec.pruned = Some(items.len() as u64);
+                } else {
+                    self.settle_pruned(items.len() as u64, stage);
+                }
+            } else {
+                self.settle_pruned(items.len() as u64, stage);
+            }
+        }
+    }
+
+    /// decision/answered:以 id 配对收口裁决(暂存中的折叠裁决优先——它还没有
+    /// 台账行)
+    fn on_decision_answered(&mut self, ev: &EventEnvelope) {
+        let id = ev.data["id"].as_str().unwrap_or_default();
+        let ok = ev.data["ok"].as_bool().unwrap_or(false);
+        let answers = ok
+            .then(|| ev.data.get("answers").filter(|a| !a.is_null()).cloned())
+            .flatten();
+        let error = (!ok).then(|| {
+            ev.data["error"]
+                .as_str()
+                .unwrap_or("decision failed")
+                .to_string()
+        });
+        let duration_ms = ev.data["durationMs"].as_i64().unwrap_or(0);
+        // 暂存中的折叠裁决优先收口(它还没有台账行)
+        let stashed = self
+            .fold_stash
+            .as_mut()
+            .and_then(|s| s.decision.as_mut())
+            .filter(|(_, _, d)| d.id == id);
+        match stashed {
+            Some((_, _, d)) => {
+                d.answers = answers;
+                d.error = error;
+                d.duration_ms = duration_ms;
+            }
+            None => self.settle_decision(id, answers, error, duration_ms),
+        }
+    }
+
+    /// 折叠终局 failed:摘要不会来了(自动路径失败是静默的 Skipped)
+    /// ——暂存兜底出账,收据不悬置到下一次折叠或 turn 结束
+    fn on_compaction_progress(&mut self, ev: &EventEnvelope) {
+        if ev.data["phase"].as_str() == Some("failed") {
+            self.flush_fold_stash();
+        }
+    }
+
+    /// compaction/summary:折叠行成形(审计事实 + 裁决 receipt + 摘要)
+    fn on_compaction_summary(&mut self, ev: &EventEnvelope) {
+        let summary = ev.data["summary"].as_str().unwrap_or_default();
+        let (fold, decision, elapsed) = self.compose_fold(ev);
+        self.stage_record(TrajectoryRecord {
+            index: 0,
+            seq: ev.seq,
+            kind: "compacted".into(),
+            turn: if self.turn == 0 {
+                None
+            } else {
+                Some(self.turn)
+            },
+            group: "Message".into(),
+            turn_start: !self.turn_has_record && self.turn > 0,
+            text: if summary.trim().is_empty() {
+                "Context compacted".into()
+            } else {
+                one_line(summary, 200)
+            },
+            result: None,
+            is_error: false,
+            // 本次折叠耗时(审计 → 摘要;审计缺席 = 未知)
+            time_seconds: elapsed,
+            started_at: Some(ev.time),
+            request_number: None,
+            input: None,
+            output: None,
+            think: None,
+            ttft_ms: None,
+            payload: None,
+            output_detail: if summary.is_empty() {
+                None
+            } else {
+                Some(summary.to_string())
+            },
+            thinking_detail: None,
+            system_prompt: None,
+            tools_catalog: None,
+            schema_detail: None,
+            source: None,
+            decision,
+            fold,
+        });
+        if self.turn > 0 {
+            self.turn_has_record = true;
         }
     }
 }
