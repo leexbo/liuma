@@ -10,11 +10,12 @@ use crate::exports::liuma::tools::tools;
 
 static CONFIG: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
-/// 读 init 时的 config(guest 信任宿主已按 config-schema 校验)
+/// 读 init 时的 config(guest 信任宿主已按 config-schema 校验)。
+/// 恢复式取锁:中毒也取回原值(单实例单 Store,中毒只说明曾有 panic)
 fn config() -> Result<serde_json::Value, String> {
     CONFIG
         .lock()
-        .map_err(|_| "config lock poisoned (guest bug)".to_string())?
+        .unwrap_or_else(|p| p.into_inner())
         .clone()
         .ok_or_else(|| "not initialized: lifecycle.init first".to_string())
 }
@@ -30,18 +31,14 @@ impl lifecycle::Guest for ExampleToolComponent {
         if value["label"].as_str().is_none() {
             return Err("config missing required field: label".to_string());
         }
-        let mut slot = CONFIG
-            .lock()
-            .map_err(|_| "config lock poisoned (guest bug)".to_string())?;
+        let mut slot = CONFIG.lock().unwrap_or_else(|p| p.into_inner());
         *slot = Some(value);
         Ok(())
     }
 
     async fn dispose() -> Result<(), String> {
         // 本组件无持久资源(纯函数工具):config 丢弃即可
-        let mut slot = CONFIG
-            .lock()
-            .map_err(|_| "config lock poisoned (guest bug)".to_string())?;
+        let mut slot = CONFIG.lock().unwrap_or_else(|p| p.into_inner());
         *slot = None;
         Ok(())
     }

@@ -12,9 +12,9 @@ use crate::log::EventLog;
 static LOG: Mutex<Option<EventLog>> = Mutex::new(None);
 
 fn with_log<T>(f: impl FnOnce(&mut EventLog) -> Result<T, String>) -> Result<T, String> {
-    let mut guard = LOG
-        .lock()
-        .map_err(|_| "session log lock poisoned (guest bug)".to_string())?;
+    // 恢复式取锁:中毒也取回原值(单实例单 Store;完整性由 EventLog 的
+    // seq 连续性守卫兜底)
+    let mut guard = LOG.lock().unwrap_or_else(|p| p.into_inner());
     let log = guard.get_or_insert_with(EventLog::new);
     f(log)
 }

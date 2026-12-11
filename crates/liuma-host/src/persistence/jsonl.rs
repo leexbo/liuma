@@ -154,10 +154,9 @@ impl JsonlBackend {
     /// 写后 flush
     pub fn append(&self, ev: &EventEnvelope) -> Result<(), PersistenceError> {
         let records = {
-            let mut packer = self
-                .packer
-                .lock()
-                .map_err(|_| PersistenceError::Io(std::io::Error::other("jsonl packer 锁中毒")))?;
+            // 恢复式取锁:中毒也取回原值继续写(此前 map_err 让中毒后的
+            // 每次追加都失败——事件只留在内存)
+            let mut packer = self.packer.lock().unwrap_or_else(|p| p.into_inner());
             packer.feed(ev.clone())
         };
         self.write_records(&records)
@@ -166,20 +165,14 @@ impl JsonlBackend {
     /// 冲刷打包器尾部(会话关闭/重开前调用;不足 MIN_RUN 的尾段还原为事件行)
     pub fn flush(&self) -> Result<(), PersistenceError> {
         let records = {
-            let mut packer = self
-                .packer
-                .lock()
-                .map_err(|_| PersistenceError::Io(std::io::Error::other("jsonl packer 锁中毒")))?;
+            let mut packer = self.packer.lock().unwrap_or_else(|p| p.into_inner());
             packer.take_run()
         };
         self.write_records(&records)
     }
 
     fn write_records(&self, records: &[StorageRecord]) -> Result<(), PersistenceError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| PersistenceError::Io(std::io::Error::other("jsonl writer 锁中毒")))?;
+        let mut writer = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         for rec in records {
             match rec {
                 StorageRecord::Event(ev) => serde_json::to_writer(&mut *writer, ev)?,

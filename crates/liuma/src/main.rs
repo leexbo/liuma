@@ -441,9 +441,10 @@ impl liuma_plan::PlanReviewPort for CliReview {
 /// durability sink 独占——此处再写盘会把同一 seq 落两行,会话重载即被
 /// 连续性守卫拒收)
 fn review_append(inner: &CliReviewInner, ev: EventEnvelope) {
-    if let Ok(mut l) = inner.log.lock() {
-        let _ = l.append(ev);
-    }
+    // 恢复式取锁:中毒也取回原值落档(此前 if let Ok 在中毒时静默丢弃
+    // 审批事件)
+    let mut l = inner.log.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = l.append(ev);
 }
 
 /// 终局事件(批准切 standard;拒绝留 plan 模式,反馈入档)
@@ -811,4 +812,54 @@ async fn serve(common: CommonOpts) -> anyhow::Result<()> {
     gateway.set_plan_review(plan_review);
     serve_stdio(gateway, tokio::io::stdin(), tokio::io::stdout()).await?;
     Ok(())
+}
+
+/// 锁恢复式回归锁(AGENTS.md §1)
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// 把一把标准库互斥锁置为中毒(另起线程持锁 panic;中毒即静默)
+    fn poison(lock: &Arc<Mutex<EventLog>>) {
+        let target = Arc::clone(lock);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let joined = std::thread::spawn(move || {
+            let _guard = target.lock().unwrap();
+            panic!("poison the mutex on purpose");
+        })
+        .join();
+        std::panic::set_hook(prev_hook);
+        assert!(joined.is_err(), "毒化线程应以 panic 收场");
+        assert!(lock.lock().is_err(), "锁应已中毒");
+    }
+
+    /// 日志锁中毒后审批事件仍落档——此前 `if let Ok` 在中毒时把审批/
+    /// 拒绝终局静默丢弃,重开会话的计划态无从收口。
+    #[test]
+    fn poisoned_log_review_append_still_appends() {
+        let inner = CliReviewInner {
+            log: Arc::new(Mutex::new(EventLog::new())),
+            cancel: liuma_agent_loop::CancelToken::new(),
+            interactive: false,
+            tx: Mutex::new(None),
+        };
+        poison(&inner.log);
+        review_append(
+            &inner,
+            EventEnvelope::new("plan/approved", 0, serde_json::json!({ "plan": "# p" })),
+        );
+        let types: Vec<String> = inner
+            .log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|ev| ev.r#type.clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec!["plan/approved".to_string()],
+            "锁中毒不得丢审批事件"
+        );
+    }
 }

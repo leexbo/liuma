@@ -151,15 +151,18 @@ impl SkillService {
             return None;
         }
         let (size, mtime) = (md.len(), md.modified().ok());
-        if let Ok(cache) = self.cache.lock()
-            && let Some(hit) = cache.get(&cand.path)
-            && hit.size == size
-            && hit.mtime == mtime
+        // 恢复式取锁:中毒也取回原值(此前 let-chain 在中毒时跳过缓存)
         {
-            return hit
-                .parsed
-                .as_ref()
-                .map(|p| self.summary_from_parsed(cand, p.clone()));
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = cache.get(&cand.path)
+                && hit.size == size
+                && hit.mtime == mtime
+            {
+                return hit
+                    .parsed
+                    .as_ref()
+                    .map(|p| self.summary_from_parsed(cand, p.clone()));
+            }
         }
         let parsed = std::fs::read_to_string(&cand.path)
             .ok()
@@ -174,16 +177,15 @@ impl SkillService {
                 }
             })
             .unwrap_or(None);
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(
-                cand.path.clone(),
-                SummaryCache {
-                    size,
-                    mtime,
-                    parsed: parsed.clone(),
-                },
-            );
-        }
+        // 恢复式取锁:中毒也取回原值(此前 if let Ok 在中毒时不写缓存)
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            cand.path.clone(),
+            SummaryCache {
+                size,
+                mtime,
+                parsed: parsed.clone(),
+            },
+        );
         parsed.map(|p| self.summary_from_parsed(cand, p))
     }
 

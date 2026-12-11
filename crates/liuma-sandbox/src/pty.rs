@@ -62,10 +62,12 @@ impl PtyKiller {
 
     /// 立即终止(killer 语义;已消费/已退出则无操作)
     pub fn kill(&self) {
-        if let Ok(mut guard) = self.killer.lock()
-            && let Some(mut killer) = guard.take()
+        // 恢复式取锁:中毒也取回原值(此前 let-chain 在中毒时静默不杀)
         {
-            killer.kill().ok();
+            let mut guard = self.killer.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mut killer) = guard.take() {
+                killer.kill().ok();
+            }
         }
     }
 }
@@ -159,9 +161,12 @@ impl PtySession {
                 match std::io::Read::read(&mut reader, &mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Ok(mut buf) = target.lock() {
-                            buf.extend_from_slice(&chunk[..n]);
-                        }
+                        // 恢复式取锁:中毒也取回原值(此前 if let Ok 在中毒
+                        // 时丢掉这段输出)
+                        target
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend_from_slice(&chunk[..n]);
                     }
                     Err(_) => break,
                 }
@@ -208,7 +213,8 @@ impl PtySession {
     pub async fn read_to_end(&mut self) -> Result<String, PtyError> {
         let (buf, task) = self.start_read()?;
         task.await.map_err(|e| PtyError::Io(e.to_string()))?;
-        let bytes = buf.lock().map(|b| b.clone()).unwrap_or_default();
+        // 恢复式取锁:中毒也取回原值(此前中毒时返回空输出)
+        let bytes = buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
         Ok(crate::text::decode_output(&bytes))
     }
 
@@ -330,6 +336,48 @@ impl PtySession {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// 把一把标准库互斥锁置为中毒(另起线程持锁 panic;中毒即静默)
+    fn poison<T: Send + 'static>(lock: &std::sync::Arc<std::sync::Mutex<T>>) {
+        let target = std::sync::Arc::clone(lock);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let joined = std::thread::spawn(move || {
+            // 本模块是 cfg(all(test, unix)),clippy 的「测试内放行」不认
+            // 辅助函数——取锁同样写恢复式
+            let _guard = target.lock().unwrap_or_else(|p| p.into_inner());
+            panic!("poison the mutex on purpose");
+        })
+        .join();
+        std::panic::set_hook(prev_hook);
+        assert!(joined.is_err(), "毒化线程应以 panic 收场");
+        assert!(lock.lock().is_err(), "锁应已中毒");
+    }
+
+    /// 锁恢复式回归锁(AGENTS.md §1):输出缓冲锁中毒后读循环仍累积
+    /// 每一块——此前 `if let Ok` 在中毒时丢掉这段输出。子进程先睡再
+    /// 打印,保证毒化发生在首块输出到达之前。不做嵌套沙箱探测:openpty
+    /// 不可用就让它失败,环境缺件不得表述为通过。
+    #[tokio::test]
+    async fn pty_read_buffer_keeps_chunks_after_poison() {
+        let dir = std::env::temp_dir().join(format!("liuma-pty-poison-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = spawn_pty(
+            "/bin/bash",
+            &["-c".into(), "sleep 0.5; echo poison-ok".into()],
+            Some(&dir),
+            None,
+        )
+        .expect("pty spawn");
+        let (buf, task) = session.start_read().expect("read");
+        poison(&buf);
+        task.await.expect("reader task");
+        let bytes = buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let text = crate::text::decode_output(&bytes);
+        assert!(text.contains("poison-ok"), "锁中毒不得丢输出块:{text:?}");
+        let _ = session.wait().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // 用例载荷是 POSIX 语义(`/bin/bash -c`、`test -t 1`、`sandbox-exec`
     // 探测);Windows 侧对应用例随阶段 4 的 ConPTY 工作落

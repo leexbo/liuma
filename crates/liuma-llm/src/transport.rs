@@ -58,10 +58,9 @@ impl<T> InvariantGate<T> {
 
     /// 内容级校验:实际请求 vs 日志派生
     pub fn verify(&self, header: &RequestHeader, messages: &Value) -> Result<(), GateError> {
-        let log = self
-            .log
-            .lock()
-            .map_err(|_| GateError::Violation(internal_error("log 锁中毒")))?;
+        // 恢复式取锁:中毒也取回原值校验(此前 map_err 把中毒上报成闸门
+        // 违规,请求被拒)
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         // 期望侧与 engine 共用同一投影(裁剪/折叠策略栈;唯一实现)
         let snap: Vec<liuma_session::EventEnvelope> = log.iter().collect();
         let derived_messages = derive_visible_messages(snap.iter());
@@ -73,13 +72,6 @@ impl<T> InvariantGate<T> {
             &derived_header,
         )?;
         Ok(())
-    }
-}
-
-fn internal_error(msg: &str) -> InvariantViolation {
-    InvariantViolation::MessagesDiverge {
-        derived: msg.to_string(),
-        actual: String::new(),
     }
 }
 

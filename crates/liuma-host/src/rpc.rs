@@ -382,10 +382,9 @@ impl<T: LlmTransport + Summarizer + Send, TOOLS: ToolPort + Send> Gateway<T, TOO
         match method {
             "turn" => self.do_turn(params).await,
             "log" => {
-                let log = self
-                    .log
-                    .lock()
-                    .map_err(|_| JsonRpcError::internal("log 锁中毒"))?;
+                // 恢复式取锁:中毒也取回原值(此前 map_err 让 RPC 以
+                // 「log 锁中毒」失败)
+                let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
                 let events: Vec<EventEnvelope> = log.iter().collect();
                 Ok((
                     json!({ "events": events, "highWater": log.high_water() }),
@@ -393,17 +392,14 @@ impl<T: LlmTransport + Summarizer + Send, TOOLS: ToolPort + Send> Gateway<T, TOO
                 ))
             }
             "attribution" => {
-                let log = self
-                    .log
-                    .lock()
-                    .map_err(|_| JsonRpcError::internal("log 锁中毒"))?;
+                let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
                 Ok((json!({ "chain": attribution_chain(&log) }), Vec::new()))
             }
             "status" => {
                 let high_water = self
                     .log
                     .lock()
-                    .map_err(|_| JsonRpcError::internal("log 锁中毒"))?
+                    .unwrap_or_else(|p| p.into_inner())
                     .high_water();
                 Ok((
                     json!({ "phase": format!("{:?}", self.engine.phase()), "highWater": high_water }),

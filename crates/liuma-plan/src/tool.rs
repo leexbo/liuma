@@ -52,11 +52,10 @@ impl PlanTool {
         }
     }
 
-    /// 当前模式(锁失败按缺省 standard,不连坐工具执行)
+    /// 当前模式(恢复式取锁:中毒也取回原值——此前锁失败直接按缺省
+    /// standard,plan 会话的工具面会按错档放行)
     fn current_mode(&self) -> String {
-        let Ok(log) = self.log.lock() else {
-            return "standard".into();
-        };
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         current_mode(&log)
     }
 }
