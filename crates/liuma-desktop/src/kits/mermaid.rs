@@ -99,19 +99,6 @@ pub(crate) struct MermaidCardCallbacks {
     pub download: DownloadCb,
 }
 
-impl MermaidCardCallbacks {
-    /// 非交互调用点(轨迹/计划页等无查看器场景):全部空动作,卡片无工具条。
-    #[allow(dead_code)]
-    pub fn none() -> Self {
-        Self {
-            toggle_code: Arc::new(|_, _, _| {}),
-            copy: Arc::new(|_, _, _, _| {}),
-            enlarge: Arc::new(|_, _, _, _| {}),
-            download: Arc::new(|_, _, _, _| {}),
-        }
-    }
-}
-
 /// 单条消息的 mermaid 卡片集:动作钩子 + 每卡片 key 的状态快照。
 /// 宿主在 `assistant_block`(有 `cx`)读 store 组装后传入渲染链;`diagram`
 /// 按自身 key 查快照——渲染链无需 `cx`。

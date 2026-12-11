@@ -25,18 +25,6 @@ pub enum Decision {
 }
 
 impl Decision {
-    #[allow(dead_code)] // 词汇完备性:parse_* 三件套对称保留
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "approve" => Some(Self::Approve),
-            "allow" => Some(Self::Allow),
-            "block" => Some(Self::Block),
-            "deny" => Some(Self::Deny),
-            "ask" => Some(Self::Ask),
-            _ => None,
-        }
-    }
-
     fn parse_top_level(s: &str) -> Option<Self> {
         match s {
             "approve" => Some(Self::Approve),

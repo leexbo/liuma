@@ -36,11 +36,11 @@ impl HostBridge {
         Self::build(workspace, fake, api_key, None, 4)
     }
 
-    /// 指定会话根构建(测试注入临时根,避免污染 ~/.liuma)。
+    /// 指定会话根构建(测试注入临时根,避免污染 ~/.liuma;仅测试使用)。
     /// runtime 用 2 worker:测试二进制内并行装配大量 harness,4 worker
     /// × N 会线程超卖,放大帧泵与轮询的竞争;1 worker 则把 fetch_billing
     /// 等 HTTP 往返与泵任务串行化,并行负载下偶发饿死 —— 2 为折中
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new_at(
         workspace: PathBuf,
         fake: bool,
