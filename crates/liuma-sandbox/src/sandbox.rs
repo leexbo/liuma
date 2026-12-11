@@ -525,6 +525,12 @@ pub fn landlock_pre_exec(
 ) -> Result<(), SandboxError> {
     use std::os::unix::process::CommandExt;
     let rules = policy.clone();
+    // SAFETY: pre_exec 的要求是闭包在 fork 之后的子进程里只做
+    // async-signal-safe 的调用。**当前闭包不满足**:apply_landlock 会打开
+    // 路径 fd、往规则集里压规则、把错误格式化成 String(堆分配,fork 后
+    // 可能撞上另一线程持有的分配器锁)。规则集应在 fork 之前建好,闭包内
+    // 只留 restrict_self 的系统调用——与 apply_landlock 对 landlock API 的
+    // 误用(Linux 下编译不过)一并修
     unsafe {
         command.pre_exec(move || apply_landlock(&rules).map_err(std::io::Error::other));
     }

@@ -50,7 +50,7 @@ pub(crate) fn clear_env_proxies() {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        // SAFETY(测试基线):仅在测试二进制内调用,同二进制的网络用例
+        // SAFETY: 测试基线——仅在测试二进制内调用,同二进制的网络用例
         // 全部面向回环 mock,清代理是共同期望状态
         unsafe { std::env::remove_var(k) }
     }

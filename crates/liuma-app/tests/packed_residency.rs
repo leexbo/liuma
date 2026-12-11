@@ -13,8 +13,12 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 struct Counting;
 
+// SAFETY: 计数分配器只把每次调用原样转交给 System 分配器,内存语义
+// (对齐、尺寸、分配/释放配对)与之完全一致;LIVE 是宽松序的原子计数,
+// 只用于观测,不影响返回给调用方的指针
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: l 是 GlobalAlloc 调用方给出的合法 Layout,原样转交
         let p = unsafe { System.alloc(l) };
         if !p.is_null() {
             LIVE.fetch_add(l.size(), Ordering::Relaxed);
@@ -23,9 +27,13 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size(), Ordering::Relaxed);
+        // SAFETY: p 是先前经本分配器 alloc / realloc 得到且尚未释放的
+        // 指针,l 与分配时一致(GlobalAlloc 契约),原样转交
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        // SAFETY: p 与 l 的配对同 dealloc;n 是调用方给出的新容量,
+        // 原样转交
         let q = unsafe { System.realloc(p, l, n) };
         if !q.is_null() {
             if n >= l.size() {

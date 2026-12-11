@@ -31,6 +31,7 @@ fn decode_ansi(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
     }
+    // SAFETY: GetACP 无实参,只读系统设置
     let cp = unsafe { GetACP() };
     let len = i32::try_from(bytes.len()).ok()?;
     // 容量按 UTF-16 最坏情况给足:每个字节至多产出一个码元

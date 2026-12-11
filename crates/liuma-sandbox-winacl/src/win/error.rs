@@ -22,6 +22,7 @@ impl WinError {
     pub fn last(api: &'static str) -> Self {
         Self {
             api,
+            // SAFETY: GetLastError 无实参,只读调用线程的「上次错误码」
             code: unsafe { GetLastError() },
             context: None,
         }

@@ -318,6 +318,10 @@ fn draw_icon(ctx: &CGContext, layers: &[LogoLayer], viewbox: (f64, f64, f64, f64
 /// 位图绘制并桥接 NSImage(失败返回 None)。
 fn render(layers: &[LogoLayer], viewbox: (f64, f64, f64, f64)) -> Option<Retained<NSImage>> {
     let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: 实参满足 CGBitmapContextCreate 的文档前置条件——宽高为正、
+    // colorSpace 是上面创建的 RGB 空间(非索引色)、alphaInfo 受支持;data
+    // 传 NULL,位图缓冲由 CoreGraphics 自行分配并随返回的上下文存活,
+    // 不触碰调用方内存。创建失败时返回 NULL,由 `?` 转成 None
     let ctx = unsafe {
         CGBitmapContextCreate(
             std::ptr::null_mut(),
@@ -368,6 +372,8 @@ pub fn set_app_icon_1024() {
         return;
     };
     let app = NSApplication::sharedApplication(marker);
+    // SAFETY: setApplicationIconImage 须在主线程调用;本函数开头的
+    // MainThreadMarker::new() 已确认当前在主线程,ns_image 在调用期间存活
     unsafe {
         app.setApplicationIconImage(Some(&ns_image));
     }
@@ -382,6 +388,8 @@ mod tests {
     fn render_pixels(draw: impl FnOnce(&CGContext)) -> Vec<u8> {
         use objc2_core_graphics::CGBitmapContextGetData;
         let space = CGColorSpace::new_device_rgb().unwrap();
+        // SAFETY: 同 render——实参均为常量与上面存活的 RGB 色彩空间,
+        // data 传 NULL,位图缓冲由 CoreGraphics 分配
         let ctx = unsafe {
             CGBitmapContextCreate(
                 std::ptr::null_mut(),
@@ -397,6 +405,9 @@ mod tests {
         draw(&ctx);
         let data = CGBitmapContextGetData(Some(&ctx));
         assert!(!data.is_null());
+        // SAFETY: data 非空由上面的断言保证,指向本函数创建的位图缓冲,
+        // 此刻仍由 ctx 持有;RGBA 每像素 4 字节,行距不小于 SIZE×4,读
+        // SIZE×SIZE×4 字节必在界内;随即 to_vec 复制,不外泄借用
         unsafe { std::slice::from_raw_parts(data as *const u8, SIZE as usize * SIZE as usize * 4) }
             .to_vec()
     }

@@ -65,6 +65,11 @@ pub fn resolve_credential(explicit: Option<&str>, provider: &ProviderEntry) -> O
 mod tests {
     use super::*;
 
+    // 环境变量写入(edition 2024 起 set_var / remove_var 为 unsafe):各用例
+    // 用独占的变量名,写入、读取、清除都在本线程内完成。set_var 的安全前提
+    // 是「无其它线程并发读写环境变量」——同二进制里经 HOME 解析路径的
+    // 用例与写入并不互斥,属测试进程的既有残余
+
     /// 测试 provider(默认链环境变量名 = {ID 大写}_API_KEY;
     /// 各用例用不同 id,避免并行测试互踩进程级环境变量)
     fn provider_named(id: &str, cred_ref: Option<&str>, api_key: Option<&str>) -> ProviderEntry {
@@ -128,11 +133,14 @@ mod tests {
             Some("from-settings")
         );
         let empty = provider_named("liumaset2", Some("env:LIUMA_SET_REF_VAR"), Some(""));
+        // SAFETY: set_var 要求无其它线程并发读写环境变量;
+        // LIUMA_SET_REF_VAR 仅本用例读写,写入后同线程解析
         unsafe { std::env::set_var("LIUMA_SET_REF_VAR", "from-ref") };
         assert_eq!(
             resolve_credential(None, &empty).as_deref(),
             Some("from-ref")
         );
+        // SAFETY: 清除的是上面刚写入、仅本用例读过的变量
         unsafe { std::env::remove_var("LIUMA_SET_REF_VAR") };
     }
 
@@ -140,6 +148,8 @@ mod tests {
     #[test]
     fn ref_semantics() {
         let var = default_env_name("liumaref");
+        // SAFETY: set_var 要求无其它线程并发读写环境变量;var 是 liumaref
+        // 的默认名,仅本用例读写
         unsafe { std::env::set_var(&var, "from-default") };
         let dangling = provider_named("liumaref", Some("env:LIUMA_REF_MISSING_VAR"), None);
         assert_eq!(resolve_credential(None, &dangling), None);
@@ -148,6 +158,7 @@ mod tests {
             resolve_credential(None, &unparseable).as_deref(),
             Some("from-default")
         );
+        // SAFETY: 清除本用例独占的变量
         unsafe { std::env::remove_var(&var) };
     }
 
@@ -156,8 +167,11 @@ mod tests {
     fn default_env_fallback() {
         let p = provider_named("liumadef", None, None);
         let var = default_env_name("liumadef");
+        // SAFETY: set_var 要求无其它线程并发读写环境变量;var 是 liumadef
+        // 的默认名,仅本用例读写
         unsafe { std::env::set_var(&var, "from-env") };
         assert_eq!(resolve_credential(None, &p).as_deref(), Some("from-env"));
+        // SAFETY: 清除本用例独占的变量
         unsafe { std::env::remove_var(&var) };
         assert_eq!(resolve_credential(None, &p), None);
     }

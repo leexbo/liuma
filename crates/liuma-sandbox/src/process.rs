@@ -318,6 +318,9 @@ impl Child {
     fn signal_group(&self, sig: i32) -> Result<(), ProcessError> {
         if let Some(pgid) = self.pgid {
             // 负 pid = 进程组
+            // SAFETY: kill 无指针实参,任何 pid/sig 组合都不构成内存违规;
+            // pgid 取自本类型 spawn 的子进程(process_group(0) 之后的
+            // pid,恒为正),取负即「该进程组」;失败经返回值与 errno 上报
             let rc = unsafe { libc::kill(-pgid, sig) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 return Err(ProcessError::Wait(format!(
@@ -358,6 +361,8 @@ impl GroupKiller {
     #[cfg(unix)]
     pub fn signal(&self, sig: i32) -> Result<(), ProcessError> {
         if let Some(pgid) = self.pgid {
+            // SAFETY: 同 Child::signal_group——kill 无指针实参;pgid 是
+            // spawn 时记录的子进程组 id(恒为正),取负即「该进程组」
             let rc = unsafe { libc::kill(-pgid, sig) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
                 return Err(ProcessError::Wait(format!(
@@ -406,6 +411,8 @@ impl GroupKiller {
     fn group_gone(&self) -> bool {
         match self.pgid {
             Some(pgid) => {
+                // SAFETY: 信号 0 只做存在性与权限探测、不投递;kill 无指针
+                // 实参,pgid 同上
                 let rc = unsafe { libc::kill(-pgid, 0) };
                 rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
             }

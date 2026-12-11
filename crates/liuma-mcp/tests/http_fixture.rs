@@ -20,6 +20,12 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
+/// 环境变量的进程级互斥:本文件每个用例全程持有。http_connect 用例要改写
+/// 代理变量,而 `McpServerPort::start` 里的 reqwest 在建客户端时读环境
+/// ——set_var / remove_var 的安全前提(无其它线程并发读写环境变量)只有
+/// 把同二进制的用例串行化才能成立,顺带保证毒环境不外溢给并行用例
+static ENV_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 起进程内 fixture:accept 循环线程 + 一连接一请求一响应
 /// (Connection: close,同原 python BaseHTTPRequestHandler 的 HTTP/1.0
 /// 逐请求重连语义;rmcp 客户端兼容)。线程随测试进程退出回收
@@ -197,10 +203,13 @@ async fn wait_tools(port: &mut McpServerPort) {
 
 #[tokio::test]
 async fn http_connect_discover_call_and_headers_passthrough() {
+    let _env_serial = ENV_SERIAL.lock().await;
     // 回归锁:环境代理不得劫持回环端点。带死代理跑本测试——修复前
     // initialize 逐次 error sending request(reqwest 吃 http_proxy 不豁
     // 回环;CI runner 的代理环境实证本缺陷)。reqwest 在 Client 构建
     // 时读环境,故必须在 McpServerPort::start 之前下毒
+    // SAFETY: set_var 要求无其它线程并发读写环境变量;本文件用例全程
+    // 持 ENV_SERIAL,另一用例里的环境读取不会与本次写入并发
     unsafe {
         std::env::set_var("http_proxy", "http://127.0.0.1:9");
         std::env::set_var("https_proxy", "http://127.0.0.1:9");
@@ -241,6 +250,7 @@ async fn http_connect_discover_call_and_headers_passthrough() {
     );
     mcp_port.shutdown();
     // 毒环境用后即清(进程级变量不外溢给同二进制的其它用例)
+    // SAFETY: 同上——ENV_SERIAL 仍持有;端口已 shutdown,不再有环境读取
     unsafe {
         std::env::remove_var("http_proxy");
         std::env::remove_var("https_proxy");
@@ -249,6 +259,7 @@ async fn http_connect_discover_call_and_headers_passthrough() {
 
 #[tokio::test]
 async fn http_invalid_url_fails_fast_with_status() {
+    let _env_serial = ENV_SERIAL.lock().await;
     let mcp_port = McpServerPort::start(
         http_config("not a url".into(), BTreeMap::new()),
         CancelToken::new(),

@@ -167,6 +167,9 @@ fn is_exact_ace(dacl: &ACL, sid: &LocalSid, mask: u32) -> bool {
             continue;
         }
         // SidStart 是 ACE 里内联 SID 的起点(不是指针)
+        // SAFETY: ace 指向 ACL 缓冲区内第 i 个 ACE(GetAce 产出,类型已判为
+        // ACCESS_ALLOWED_ACE),SidStart 的偏移落在该 ACE 内;这里只做指针
+        // 算术,不解引用(解引用见下面的 EqualSid)
         let ace_sid = unsafe {
             (ace as *const u8).add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)) as *mut _
         };

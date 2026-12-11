@@ -80,7 +80,7 @@ fn clear_env_proxies() {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        // SAFETY(测试基线):本文件用例全部面向回环 mock,清代理是
+        // SAFETY: 测试基线——本文件用例全部面向回环 mock,清代理是
         // 共同期望状态
         unsafe { std::env::remove_var(k) }
     }

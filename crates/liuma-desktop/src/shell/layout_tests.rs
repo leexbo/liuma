@@ -2380,6 +2380,8 @@ fn provider_switch_refreshes_billing_badge(cx: &mut TestAppContext) {
         );
         std::io::Write::write_all(&mut stream, resp.as_bytes()).unwrap();
     });
+    // SAFETY: set_var 要求无其它线程并发读写环境变量;
+    // LIUMA_BILLING_SWITCH_KEY 仅本用例读写,注入先于下面的凭据解析
     unsafe { std::env::set_var("LIUMA_BILLING_SWITCH_KEY", "test-key") };
     let mut glm = liuma_core::settings::builtin_provider();
     glm.id = "glm".into();
@@ -6273,7 +6275,7 @@ fn clear_env_proxies() {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        // SAFETY(测试基线):仅 billing 回环 mock 用例调用,清代理是
+        // SAFETY: 测试基线——仅 billing 回环 mock 用例调用,清代理是
         // 它们的共同期望状态
         unsafe { std::env::remove_var(k) }
     }

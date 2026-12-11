@@ -27,6 +27,8 @@ impl Job {
         }
         let job = Self(handle);
 
+        // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION 是纯 C 结构体(整数、
+        // 裸指针与布尔位域,无引用),全零是合法值;随后写入 LimitFlags 再用
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: info 与所声明的类型长度一致

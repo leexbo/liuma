@@ -49,8 +49,11 @@ pub fn spawn_in_job(
 
     // stdio 由 runner 继承(liuma 已把管道接到 runner 上):把三个标准句柄
     // 显式传给载荷,并确保它们带继承位
+    // SAFETY: GetStdHandle 无指针实参,只读取本进程的标准句柄
     let std_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    // SAFETY: 同上
     let std_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    // SAFETY: 同上
     let std_err = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
     for handle in [std_in, std_out, std_err] {
         if !handle.is_null() {
@@ -59,6 +62,8 @@ pub fn spawn_in_job(
         }
     }
 
+    // SAFETY: STARTUPINFOW 是纯 C 结构体(整数、位域与裸指针,无引用),
+    // 全零是合法初值;cb 在下一行写为本类型大小
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -67,6 +72,8 @@ pub fn spawn_in_job(
     si.hStdOutput = std_out;
     si.hStdError = std_err;
 
+    // SAFETY: PROCESS_INFORMATION 是四个裸句柄,全零是合法初值;由下面
+    // CreateProcessAsUserW 成功后填充
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: 各缓冲区在调用期间有效;lpEnvironment = NULL 表示继承 runner 的
     // 环境——那正是 liuma 逐键设定过的环境,且天然保留 Windows 的 `=X:`

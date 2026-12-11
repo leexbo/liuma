@@ -40,7 +40,7 @@ fn clear_env_proxies() {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        // SAFETY(测试基线):本文件回环 mock 用例的期望状态
+        // SAFETY: 测试基线——本文件回环 mock 用例的期望状态
         unsafe { std::env::remove_var(k) }
     }
 }

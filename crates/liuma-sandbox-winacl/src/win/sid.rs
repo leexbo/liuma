@@ -110,6 +110,9 @@ pub fn logon_sid(token: HANDLE) -> Result<LocalSid, WinError> {
     // 缓冲来自 API,只保证字节对齐,故一律按未对齐读取——强转成
     // `*const TOKEN_GROUPS` 再解引用是未对齐解引用 UB(debug 下会直接 abort)
     let base = buf.as_ptr();
+    // SAFETY: needed 是系统给出的 TOKEN_GROUPS 字节数(非零,且不小于
+    // GroupCount 字段自身的 4 字节),读 buf 头 4 字节在界内;read_unaligned
+    // 不要求对齐
     let count = unsafe { std::ptr::read_unaligned(base as *const u32) };
     // Groups 是柔性数组:偏移取字段偏移,步长取元素大小(不能拿结构体大小减)
     let start = std::mem::offset_of!(TOKEN_GROUPS, Groups);

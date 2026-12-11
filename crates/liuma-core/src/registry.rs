@@ -10470,7 +10470,7 @@ mod tests {
             "ALL_PROXY",
             "all_proxy",
         ] {
-            // SAFETY(测试基线):仅测试用例调用,清代理是回环 mock 的
+            // SAFETY: 测试基线——仅测试用例调用,清代理是回环 mock 的
             // 共同期望状态
             unsafe { std::env::remove_var(k) }
         }

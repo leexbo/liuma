@@ -34,6 +34,10 @@ rust-version = "1.100.1"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+# 每个最外层 unsafe 块 / impl / trait 须有 `// SAFETY:` 论证。clippy 只看
+# 得到当前平台参与编译的代码——Windows / Linux 专属部分由
+# scripts/verify-safety 按源码文本兜底
+undocumented_unsafe_blocks = "deny"
 
 # 已导入类型不得再写全限定路径(IDE 同款诊断;冗余前缀不再积累)
 [workspace.lints.rust]
