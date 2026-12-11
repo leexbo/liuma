@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""verify-logging:日志门禁(生产代码只发 tracing 事件)。
+
+规则:`crates/` 下的**生产代码**里不得出现直写终端的宏——`eprintln!`、
+`println!`、`print!`、`eprint!`、`dbg!`。诊断一律走 `tracing` 的级别宏
+(`trace!` / `debug!` / `info!` / `warn!` / `error!`),由二进制入口装的
+subscriber 决定往哪写、写到什么级别(`liuma-logging`)。直写终端的问题:
+级别不分、无法过滤、GUI 进程(Finder / Dock 启动)的 stderr 根本没人看。
+
+不在本门范围(生产代码之外):
+- 测试代码——`tests/` 目录、`*_tests.rs`、`examples/`、`benches/`、
+  `build.rs`(desktop 的 `println!` 是 cargo 协议),以及 out-of-line 测试
+  模块(`<模块>/tests.rs`、`#[cfg(test)] mod x;` 引入的目录);路径判定
+  与其它门禁共用 `rustmod`。
+- 行内由 `#[cfg(…)]` 门控、且**只有 test 构建才成立**的条目
+  (`cfg(test)`、`cfg(all(test, …))`)。`cfg(any(test, feature = "x"))`、
+  `cfg(feature = "…")`、`cfg(not(test))` 在非测试构建下也参与编译,
+  照查。
+
+例外须逐处登记理由:
+- `// verify-logging: allow: <理由>` 写在该宏所在行或其上一行;
+- `//! verify-logging: allow-file: <理由>` 写在文件头部内文档里,整份
+  文件豁免(整份文件都是终端渲染的 `liuma` CLI 之类)。
+没有理由的登记不算数。
+
+检查按词法进行(同目录的 `rustlex`):字符串、注释、字符字面量里的
+`eprintln!` 字样不算;宏定义体里的算。
+
+用法:
+    python3 scripts/verify-logging              # 门禁
+    python3 scripts/verify-logging --self-test  # 门禁自测
+"""
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # 导入同目录模块不留 __pycache__
+from rustlex import lex
+from rustmod import is_test_only_path
+
+REPO = Path(__file__).resolve().parent.parent
+
+# 直写终端的宏(`std::eprintln!` 这类路径形态也算:`!` 前是宏名即可)
+MACRO = re.compile(r"(?<![\w])(eprintln|println|eprint|print|dbg)!")
+ALLOW = re.compile(r"verify-logging:\s*allow:\s*(\S.*)$")
+ALLOW_FILE = re.compile(r"^//!\s*verify-logging:\s*allow-file:\s*(\S.*)$")
+CFG = re.compile(r"\bcfg\s*\(")
+GROUP = re.compile(r"^(all|any|not)\s*\((.*)\)$", re.S)
+
+
+def _split_top(text: str) -> list[str]:
+    """按顶层逗号切分(括号内与字符串里的逗号不动)。"""
+    parts, depth, start, i, n = [], 0, 0, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i = text.index('"', i + 1) + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def requires_test(expr: str) -> bool:
+    """cfg 表达式是否**只有** test 构建才成立。"""
+    expr = expr.strip()
+    if expr == "test":
+        return True
+    m = GROUP.match(expr)
+    if not m:
+        return False  # feature = "…" / target_os = "…" / debug_assertions …
+    kind, inner = m.group(1), m.group(2)
+    parts = _split_top(inner)
+    if kind == "all":
+        return any(requires_test(p) for p in parts)
+    if kind == "any":
+        return all(requires_test(p) for p in parts)
+    return False  # not(…):表达式里出现 not(test) 即恒不依赖 test
+
+
+def _cfg_exprs(attr: str) -> list[str]:
+    """属性原文里的各个 cfg(…) 表达式(括号配平地取出)。"""
+    out = []
+    for m in CFG.finditer(attr):
+        i, depth = m.end() - 1, 0
+        while i < len(attr):
+            if attr[i] == "(":
+                depth += 1
+            elif attr[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        out.append(attr[m.end():i])
+    return out
+
+
+def _item_end(text: str, toks: list, j: int) -> int:
+    """toks[j](条目首个代码 token)所属条目的终点后下标。
+
+    以花括号配平为准;没有体的条目(`use …;`、`fn f();`、`static X: T = …;`)
+    以首个顶层 `;` 为止。
+    """
+    depth, started = 0, False
+    while j < len(toks):
+        tok = toks[j]
+        if tok.kind == "code":
+            i = tok.start
+            while i < tok.end:
+                ch = text[i]
+                if ch == "{":
+                    depth, started = depth + 1, True
+                elif ch == "}":
+                    depth -= 1
+                    if started and depth == 0:
+                        return i + 1
+                elif ch == ";" and not started:
+                    return i + 1
+                i += 1
+        elif tok.kind == "attr" and not started:
+            break  # 又是一个属性:前面那条已无体收尾(不完整条目)
+        j += 1
+    return len(text)
+
+
+def test_only_ranges(text: str, toks: list) -> list[tuple[int, int]]:
+    """行内 `#[cfg(test…)]` 条目(只有 test 构建才成立)的字符区间。"""
+    ranges = []
+    for k, tok in enumerate(toks):
+        if tok.kind != "attr":
+            continue
+        attr = text[tok.start : tok.end]
+        if not any(requires_test(e) for e in _cfg_exprs(attr)):
+            continue
+        j = k + 1
+        while j < len(toks) and toks[j].kind != "code":
+            j += 1
+        if j < len(toks):
+            ranges.append((tok.start, _item_end(text, toks, j)))
+    return ranges
+
+
+def check_source(text: str) -> list[tuple[int, str]]:
+    """扫一段 Rust 源码,返回生产代码里直写终端的 `(行号, 片段)`。"""
+    if any(ALLOW_FILE.match(ln) for ln in text.split("\n")):
+        return []
+    toks = list(lex(text))
+    skip = test_only_ranges(text, toks)
+    lines = text.split("\n")
+    found = []
+    for tok in toks:
+        if tok.kind != "code":
+            continue
+        for m in MACRO.finditer(text, tok.start, tok.end):
+            if any(a <= m.start() < b for a, b in skip):
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            marked = any(
+                ALLOW.search(lines[no]) for no in (line - 2, line - 1) if 0 <= no < len(lines)
+            )
+            if not marked:
+                found.append((line, lines[line - 1].strip()))
+    return found
+
+
+def check(repo: Path) -> list[str]:
+    problems: list[str] = []
+    for path in sorted((repo / "crates").rglob("*.rs")):
+        rel = path.relative_to(repo)
+        if "target" in rel.parts or is_test_only_path(rel, repo):
+            continue
+        for line, snippet in check_source(path.read_text(encoding="utf-8")):
+            problems.append(f"{rel.as_posix()}:{line}: {snippet}")
+    return problems
+
+
+def self_test() -> list[str]:
+    """夹具正反例:每条注明期望,返回失败项。"""
+    cases: list[tuple[str, str, int]] = [
+        # (标签, 源码, 期望违规数)
+        ("eprintln", 'eprintln!("x");', 1),
+        ("println", 'println!("x");', 1),
+        ("print", 'print!("x");', 1),
+        ("eprint", 'eprint!("x");', 1),
+        ("dbg", "let x = dbg!(1);", 1),
+        ("qualified-path-macro", 'std::eprintln!("x");', 1),
+        ("tracing-macros-ok", 'warn!("x"); error!(target: "t", "y");', 0),
+        ("inside-string-and-comment", 'let s = "eprintln!(1)"; // println!(2)', 0),
+        ("doc-comment-mention", '/// 调试时用 eprintln!() 输出\nfn f() {}', 0),
+        ("inline-test-mod", '#[cfg(test)]\nmod tests { fn t() { eprintln!("x"); } }', 0),
+        (
+            "inline-test-mod-all-gated",
+            '#[cfg(all(test, feature = "real-log"))]\nmod p { fn t() { println!("x"); } }',
+            0,
+        ),
+        ("inline-test-fn", '#[cfg(test)]\nfn probe() { eprintln!("x"); }', 0),
+        (
+            "test-fn-then-production",
+            '#[cfg(test)]\nfn probe() { eprintln!("x"); }\nfn real() { eprintln!("y"); }',
+            1,
+        ),
+        (
+            "any-with-feature-is-production",
+            '#[cfg(any(test, feature = "probe"))]\nfn p() { eprintln!("x"); }',
+            1,
+        ),
+        ("not-test-is-production", '#[cfg(not(test))]\nfn p() { eprintln!("x"); }', 1),
+        ("feature-is-production", '#[cfg(feature = "real-log")]\nfn p() { eprintln!("x"); }', 1),
+        (
+            "test-use-ends-at-semicolon",
+            '#[cfg(test)]\nuse std::io::stderr as _;\nfn f() { eprintln!("x"); }',
+            1,
+        ),
+        (
+            "test-fn-prototype-ends-at-semicolon",
+            '#[cfg(test)]\nfn probe();\nfn f() { eprintln!("x"); }',
+            1,
+        ),
+        (
+            "attr-between-cfg-and-item",
+            '#[cfg(test)]\n#[allow(dead_code)]\nfn probe() { eprintln!("x"); }',
+            0,
+        ),
+        (
+            "nested-test-mod-inside-production-mod",
+            'mod a {\n    #[cfg(test)]\n    mod t {\n        fn x() { eprintln!("x"); }\n    }\n    fn y() { eprintln!("y"); }\n}',
+            1,
+        ),
+        (
+            "macro-rules-body-is-production",
+            'macro_rules! m {\n    () => {\n        eprintln!("x");\n    };\n}',
+            1,
+        ),
+        ("allow-line-above", '// verify-logging: allow: 契约通道\neprintln!("x");', 0),
+        ("allow-same-line", 'eprintln!("x"); // verify-logging: allow: 契约通道', 0),
+        ("allow-needs-reason", '// verify-logging: allow:\neprintln!("x");', 1),
+        (
+            "allow-does-not-leak",
+            '// verify-logging: allow: 理由\neprintln!("x");\nprintln!("y");',
+            1,
+        ),
+        ("allow-file", '//! verify-logging: allow-file: CLI 渲染\nfn f() { eprintln!("x"); }', 0),
+        (
+            "allow-file-needs-reason",
+            '//! verify-logging: allow-file:\nfn f() { eprintln!("x"); }',
+            1,
+        ),
+        (
+            "cfg-gated-production-is-checked",
+            '#[cfg(windows)]\nfn p() { eprintln!("x"); }',
+            1,
+        ),
+    ]
+    failures: list[str] = []
+    for tag, src, want in cases:
+        got = len(check_source(src))
+        if got != want:
+            failures.append(f"{tag}: 期望 {want} 处违规,实际 {got} 处")
+    # 路径选择:测试路径豁免,生产路径照查,target/ 跳过
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / "crates" / "liuma-x" / "src"
+        exempt = [
+            "tests/it.rs",
+            "build.rs",
+            "examples/e.rs",
+            "foo_tests.rs",
+            "x/tests.rs",
+            "target/gen.rs",
+        ]
+        for rel in exempt:
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text('eprintln!("x");\n', encoding="utf-8")
+        # x/tests.rs 由 x.rs 以 #[cfg(test)] mod tests; 引入
+        (src / "x.rs").write_text("#[cfg(test)]\nmod tests;\n", encoding="utf-8")
+        (src / "lib.rs").write_text('eprintln!("lib");\n', encoding="utf-8")
+        (src / "y.rs").write_text('warn!("fine");\n', encoding="utf-8")
+        found = check(root)
+        if found != ["crates/liuma-x/src/lib.rs:1: eprintln!(\"lib\");"]:
+            failures.append(f"path-selection: 实际 {found}")
+        # 去掉 x.rs 的门控:x/tests.rs 不过是名字叫 tests 的生产模块,照查
+        (src / "x.rs").write_text("mod tests;\n", encoding="utf-8")
+        found = check(root)
+        if len(found) != 2 or not any(p.endswith("src/x/tests.rs:1: eprintln!(\"x\");") for p in found):
+            failures.append(f"path-selection-ungated: 实际 {found}")
+    return failures
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        failures = self_test()
+        for f in failures:
+            print(f"self-test failed: {f}")
+        print(f"verify-logging --self-test: {'FAILED' if failures else 'OK'}")
+        return 1 if failures else 0
+    problems = check(REPO)
+    for p in problems:
+        print(f"print macro in production code: {p}")
+    print(f"verify-logging: {'FAILED' if problems else 'OK'}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,8 +22,8 @@ preflight:
     bash scripts/verify-preflight
 
 # verify 脚本全集:格式 / lint / 测试 / 契约 / e2e / 链接 / 桌面文案 / 锁恢复式
-# 门禁 / SAFETY 注释门禁 / 静默跳过门禁
-verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks safety skips
+# 门禁 / SAFETY 注释门禁 / 静默跳过门禁 / 日志门禁
+verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks safety skips logging
     @echo "verify: ALL GREEN"
 
 # 桌面客户端(GPUI 原生 UI):构建 liuma-desktop;运行用 just desktop-run
@@ -76,6 +76,13 @@ skips:
 desktop-i18n:
     {{python}} scripts/verify-desktop-i18n
     {{python}} scripts/verify-desktop-i18n --self-test
+
+# 日志门禁(生产代码只发 tracing 事件:eprintln! / println! / print! / eprint! /
+# dbg! 不得回流;例外逐处登记 `// verify-logging: allow: <理由>`)+ 门禁自测
+# (夹具正反例,防假绿)
+logging:
+    {{python}} scripts/verify-logging
+    {{python}} scripts/verify-logging --self-test
 
 fmt-check:
     cargo fmt --all --check
