@@ -50,14 +50,15 @@ pub(crate) fn nav_marker_probe(snap: NavMarkerSnapshot) {
         .replace(snap);
 }
 
-/// 标记取证快照(None = 从未绘制 = 「不亮」)
-#[cfg(test)]
+/// 标记取证快照(None = 从未绘制 = 「不亮」)。读取方只有 feature
+/// `real-log` 门控的真机日志用例,随其门控(否则默认构建的测试面里是死代码)
+#[cfg(all(test, feature = "real-log"))]
 pub(crate) fn nav_marker_last() -> Option<NavMarkerSnapshot> {
     *NAV_MARKER_PROBE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// 清零取证(用例隔离)
-#[cfg(test)]
+/// 清零取证(用例隔离;门控同 [`nav_marker_last`])
+#[cfg(all(test, feature = "real-log"))]
 pub(crate) fn nav_marker_reset() {
     *NAV_MARKER_PROBE.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
