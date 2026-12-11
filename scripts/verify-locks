@@ -8,10 +8,12 @@
 - `m.lock_recover()`(liuma-core `lock.rs` 的助手)
 - `m.lock().await`(tokio 互斥锁,无中毒语义)
 
-豁免面:测试代码(`tests/` 目录、`*_tests.rs`、`#[cfg(test)]` /
-`#[cfg(all(test, …))]` 标注的条目)——测试里 `unwrap` 是既有惯例
-(clippy.toml 同样放行);`build.rs` / `examples/` / `benches/`;
-`stdin()/stdout()/stderr()` 的 `lock()`(标准 IO 句柄,不是互斥锁)。
+豁免面:测试代码(`tests/` 目录、`*_tests.rs`、`build.rs` / `examples/` /
+`benches/`;`#[cfg(test)]` / `#[cfg(all(test, …))]` 标注的条目;以及
+out-of-line 的测试模块——`<模块目录>/tests.rs`,或被
+`#[cfg(test)] mod x;` 引入的模块目录下的任意文件)——测试里 `unwrap` 是
+既有惯例(clippy.toml 同样放行);`stdin()/stdout()/stderr()` 的
+`lock()`(标准 IO 句柄,不是互斥锁)。
 确属例外(如 parking_lot 这类无中毒语义的锁)在 `.lock()` 所在行或
 其上一行写 `// verify-locks: allow: <理由>` 显式登记。
 
@@ -101,14 +103,67 @@ def check_source(text: str) -> list[tuple[int, str]]:
     return violations
 
 
-def is_test_only_path(rel: Path) -> bool:
+# 带 #[cfg(test)] 的 out-of-line 模块声明:`#[cfg(test)] mod x;`
+# (两者之间可叠其它属性)
+TEST_MOD_DECL = re.compile(
+    r"#\[cfg\(\s*(?:all\(\s*)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*"
+    r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
+)
+
+
+def _owner_module_file(directory: Path):
+    """directory 作为 out-of-line 模块时,声明它的那个文件。"""
+    if directory.name == "src":
+        for name in ("lib.rs", "main.rs"):
+            if (directory / name).is_file():
+                return directory / name
+        return None
+    beside = directory.parent / f"{directory.name}.rs"
+    inside = directory / "mod.rs"
+    if beside.is_file():
+        return beside
+    if inside.is_file():
+        return inside
+    return None
+
+
+def _declares_test_module(owner: Path, name: str) -> bool:
+    try:
+        text = owner.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return any(m.group(1) == name for m in TEST_MOD_DECL.finditer(text))
+
+
+def is_test_only_path(rel: Path, repo: Path) -> bool:
+    """路径上的文件是否整份都是测试代码。
+
+    除按名字判断(tests/ 目录、`*_tests.rs`、build.rs)之外,还认两种
+    out-of-line 形式:`<模块目录>/tests.rs`,以及被
+    `#[cfg(test)] mod x;` 引入的模块目录下的任意文件。
+    """
     parts = rel.parts
     name = rel.name
-    return (
+    if (
         name.endswith("_tests.rs")
         or name == "build.rs"
         or any(p in ("tests", "examples", "benches") for p in parts[:-1])
-    )
+    ):
+        return True
+    directory = rel.parent
+    if name == "tests.rs":
+        owner = _owner_module_file(repo / directory)
+        if owner is not None and _declares_test_module(owner, "tests"):
+            return True
+    for ancestor in [directory, *directory.parents]:
+        if ancestor == Path("."):
+            break
+        # 模块目录的声明写在「父模块的文件」里(P/mod.rs 或 P.rs;crate 根
+        # 是 src/lib.rs 或 src/main.rs)
+        owner = _owner_module_file(repo / ancestor.parent)
+        if owner is not None and _declares_test_module(owner, ancestor.name):
+            return True
+    return False
 
 
 def check(repo: Path) -> list[str]:
@@ -116,7 +171,7 @@ def check(repo: Path) -> list[str]:
     for path in sorted((repo / "crates").rglob("*.rs")):
         if "target" in path.relative_to(repo).parts:
             continue
-        if is_test_only_path(path.relative_to(repo)):
+        if is_test_only_path(path.relative_to(repo), repo):
             continue
         text = path.read_text(encoding="utf-8")
         if ".lock()" not in text:
@@ -207,6 +262,21 @@ def self_test() -> list[str]:
         (src_dir / "tests" / "it.rs").write_text(
             "fn t() { let _ = m.lock().unwrap(); }", encoding="utf-8"
         )
+        # out-of-line 测试模块:`<模块>/tests.rs`,以及被 #[cfg(test)] mod x;
+        # 引入的模块目录下的任意文件
+        (src_dir / "registry").mkdir()
+        (src_dir / "registry" / "tests.rs").write_text(
+            "fn t() { let _ = m.lock().unwrap(); }", encoding="utf-8"
+        )
+        (src_dir / "registry.rs").write_text("#[cfg(test)]\nmod tests;\n", encoding="utf-8")
+        (src_dir / "shell").mkdir()
+        (src_dir / "shell" / "mod.rs").write_text(
+            "#[cfg(test)]\n#[allow(clippy::all)]\nmod layout_tests;\n", encoding="utf-8"
+        )
+        (src_dir / "shell" / "layout_tests").mkdir()
+        (src_dir / "shell" / "layout_tests" / "support.rs").write_text(
+            "fn h() { let _ = m.lock().unwrap(); }", encoding="utf-8"
+        )
         found = check(root)
         if found:
             failures.append(f"test-only-paths: 应零违规,实际 {found}")
@@ -216,6 +286,15 @@ def self_test() -> list[str]:
         found = check(root)
         if len(found) != 1 or "bad.rs:1" not in found[0]:
             failures.append(f"production-hit: 应命中 bad.rs:1,实际 {found}")
+        # 名字叫 tests.rs 但引入处没有 #[cfg(test)]:按生产代码检查
+        (src_dir / "loose").mkdir()
+        (src_dir / "loose" / "tests.rs").write_text(
+            "fn t() { let _ = m.lock().unwrap(); }", encoding="utf-8"
+        )
+        (src_dir / "loose.rs").write_text("mod tests;\n", encoding="utf-8")
+        found = check(root)
+        if len(found) != 2 or "loose/tests.rs:1" not in found[1]:
+            failures.append(f"ungated-tests-file: 应增命中 loose/tests.rs:1,实际 {found}")
     return failures
 
 
