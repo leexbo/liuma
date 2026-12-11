@@ -256,10 +256,10 @@ pub fn log_only_receipt_sink(log: &Arc<Mutex<EventLog>>) -> liuma_decision::scen
     let log = Arc::clone(log);
     Arc::new(move |ty: &str, data: Value| {
         // 锁内 append 定 seq(持久化归日志 durability sink 单写权威);
-        // 落档失败容忍(决策属旁路面,非阻断)
-        if let Ok(mut l) = log.lock() {
-            let _ = l.append(EventEnvelope::new(ty, now_ms(), data));
-        }
+        // 落档失败容忍(决策属旁路面,非阻断)。恢复式取锁:中毒也取回
+        // 原值落档(此前 if let Ok 在中毒时把决策事件静默丢弃)
+        let mut l = log.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = l.append(EventEnvelope::new(ty, now_ms(), data));
     })
 }
 
@@ -792,15 +792,18 @@ impl<T: Send, TOOLS> Session<T, TOOLS> {
         // 已装配过的场景重复装配为等价闭包;engine sink 一律不再手动
         // backend.append(双写)
         let sink_backend = backend.clone();
-        if let Ok(mut l) = log.lock() {
+        // 恢复式取锁:中毒也取回原值(此前 if let Ok 在中毒时不装持久化
+        // 汇——此后所有事件都不落盘;header 则退回空日志兜底)。两段各自
+        // 成块:下方还要再取同一把锁,守卫不跨段
+        {
+            let mut l = log.lock().unwrap_or_else(|p| p.into_inner());
             l.set_durability_sink(Box::new(move |ev| {
                 sink_backend.append(ev).map_err(|e| e.to_string())
             }));
         }
-        let header = match log.lock() {
-            Ok(l) => build_header(&parts, &l),
-            // 装配期无并发,锁中毒以默认态兜底;首 turn 的 refresh 仍重建
-            Err(_) => build_header(&parts, &EventLog::new()),
+        let header = {
+            let l = log.lock().unwrap_or_else(|p| p.into_inner());
+            build_header(&parts, &l)
         };
         Self {
             engine: {
@@ -910,7 +913,8 @@ impl<T: Send, TOOLS> Session<T, TOOLS> {
     /// (approved/declined/cancelled)。折叠逻辑在 liuma-plan(单一语义源)。
     pub fn pending_plan(&self) -> Option<String> {
         let log = self.engine.log();
-        let l = log.lock().ok()?;
+        // 恢复式取锁:中毒也取回原值(此前 .ok()? 把中毒当成「无待批计划」)
+        let l = log.lock().unwrap_or_else(|p| p.into_inner());
         liuma_plan::pending_plan(&l)
     }
 
@@ -944,9 +948,9 @@ where
     pub fn refresh_header(&mut self) {
         let header = {
             let log = self.engine.log();
-            let Ok(l) = log.lock() else {
-                return;
-            };
+            // 恢复式取锁:中毒也取回原值重建(此前 let-else 在中毒时直接
+            // 返回,header 停留在旧态)
+            let l = log.lock().unwrap_or_else(|p| p.into_inner());
             build_header(&self.parts, &l)
         };
         self.engine.set_header(header);
@@ -1634,5 +1638,47 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.workspace, home, "根目录须回落 home");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 锁恢复式回归锁(AGENTS.md §1)
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    /// 把一把标准库互斥锁置为中毒(另起线程持锁 panic;中毒即静默)
+    fn poison<T: Send + 'static>(lock: &Arc<Mutex<T>>) {
+        let target = Arc::clone(lock);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let joined = std::thread::spawn(move || {
+            let _guard = target.lock().unwrap();
+            panic!("poison the mutex on purpose");
+        })
+        .join();
+        std::panic::set_hook(prev_hook);
+        assert!(joined.is_err(), "毒化线程应以 panic 收场");
+        assert!(lock.lock().is_err(), "锁应已中毒");
+    }
+
+    /// 日志锁中毒后 receipt 汇仍落档——此前 `if let Ok` 在中毒时把决策
+    /// 事件静默丢弃(轨迹/审计永久少这几条)。
+    #[test]
+    fn poisoned_log_receipt_sink_still_appends() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        let sink = log_only_receipt_sink(&log);
+        poison(&log);
+        sink("decision/asked", serde_json::json!({ "question": "q" }));
+        let types: Vec<String> = log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|ev| ev.r#type.clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec!["decision/asked".to_string()],
+            "锁中毒不得丢决策事件"
+        );
     }
 }
