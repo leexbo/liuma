@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use liuma_agent_loop::{
-    LlmEvent, LoopEngine, RequestHeader, ToolCallRequest, ToolOutput, ToolPort,
+    LlmEvent, LoopEngine, RequestHeader, ToolCallRequest, ToolOutput, ToolPort, TurnInputs,
 };
 use liuma_host::InstructionRuntimeState;
 use liuma_llm::{FakeProvider, InvariantGate};
@@ -123,11 +123,7 @@ impl Harness {
         let mut sink = |_: &EventEnvelope| {};
         engine
             .run_turn(
-                input,
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new(input),
                 &mut gate,
                 &mut tool,
                 &clock,

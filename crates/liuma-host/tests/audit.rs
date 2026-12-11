@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use liuma_agent_loop::{
-    LlmEvent, LoopEngine, RequestHeader, ToolCallRequest, ToolOutput, ToolPort,
+    LlmEvent, LoopEngine, RequestHeader, ToolCallRequest, ToolOutput, ToolPort, TurnInputs,
 };
 use liuma_host::JsonlBackend;
 use liuma_llm::{FakeProvider, InvariantGate};
@@ -79,11 +79,7 @@ async fn audit_attributable_and_replayable() {
 
     engine
         .run_turn(
-            "run it",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("run it"),
             &mut gate,
             &mut bash,
             &clock,

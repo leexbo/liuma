@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use liuma_agent_loop::{LoopEngine, RequestHeader};
+use liuma_agent_loop::{LoopEngine, RequestHeader, TurnInputs};
 use liuma_llm::{FakeProvider, InvariantGate};
 use liuma_session::{EventEnvelope, EventLog};
 use liuma_tools::BashTool;
@@ -120,11 +120,7 @@ async fn http_tool_round_trip_through_sandbox() {
 
     let outcome = engine
         .run_turn(
-            "create the marker",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("create the marker"),
             &mut gate,
             &mut bash,
             &clock,
@@ -200,11 +196,7 @@ async fn fake_provider_still_works_with_tools_specs() {
     let mut sink = |_ev: &EventEnvelope| {};
     engine
         .run_turn(
-            "hi",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("hi"),
             &mut gate,
             &mut bash,
             &|| 0_i64,

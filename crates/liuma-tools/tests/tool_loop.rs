@@ -14,7 +14,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use liuma_agent_loop::{LlmEvent, LoopEngine, RequestHeader};
+use liuma_agent_loop::{LlmEvent, LoopEngine, RequestHeader, TurnInputs};
 use liuma_host::JsonlBackend;
 use liuma_llm::{FakeProvider, InvariantGate};
 use liuma_session::{EventEnvelope, EventLog};
@@ -61,11 +61,7 @@ async fn tool_round_trip_through_sandbox() {
 
     let outcome = engine
         .run_turn(
-            "run the tool",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("run the tool"),
             &mut gate,
             &mut bash,
             &clock,
@@ -177,11 +173,7 @@ async fn sandboxed_tool_denies_out_of_root_write() {
 
     engine
         .run_turn(
-            "go",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("go"),
             &mut gate,
             &mut bash,
             &clock,
@@ -251,11 +243,7 @@ async fn cancel_token_aborts_running_tool_and_turn() {
     let started = std::time::Instant::now();
     let result = engine
         .run_turn(
-            "go",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("go"),
             &mut gate,
             &mut bash,
             &|| 0_i64,
@@ -315,11 +303,7 @@ async fn pty_tool_runs_and_reports_tty() {
 
     engine
         .run_turn(
-            "go",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("go"),
             &mut gate,
             &mut bash,
             &|| 0_i64,
@@ -390,11 +374,7 @@ async fn file_tools_round_trip_through_toolset() {
 
     let outcome = engine
         .run_turn(
-            "edit then verify",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("edit then verify"),
             &mut gate,
             &mut tools,
             &|| 0_i64,
@@ -475,11 +455,7 @@ async fn todo_write_events_flow_through_engine_and_restore() {
 
     engine
         .run_turn(
-            "track my work",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("track my work"),
             &mut gate,
             &mut tools,
             &|| 0_i64,
@@ -595,11 +571,7 @@ async fn plan_mode_in_turn_review_flow() {
     let mut gate = InvariantGate::new(provider, Arc::clone(&log));
     engine
         .run_turn(
-            "go",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("go"),
             &mut gate,
             &mut tools,
             &clock,
@@ -637,11 +609,7 @@ async fn plan_mode_in_turn_review_flow() {
     let mut gate = InvariantGate::new(provider, Arc::clone(&log));
     engine
         .run_turn(
-            "plan it",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("plan it"),
             &mut gate,
             &mut tools,
             &clock,
@@ -684,11 +652,7 @@ async fn plan_mode_in_turn_review_flow() {
     let mut gate = InvariantGate::new(provider, Arc::clone(&log));
     engine
         .run_turn(
-            "wire form",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("wire form"),
             &mut gate,
             &mut tools,
             &clock,
@@ -730,11 +694,7 @@ async fn plan_mode_in_turn_review_flow() {
     let mut gate = InvariantGate::new(provider, Arc::clone(&log));
     engine
         .run_turn(
-            "revise",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("revise"),
             &mut gate,
             &mut tools,
             &clock,
@@ -783,11 +743,7 @@ async fn plan_mode_in_turn_review_flow() {
     let mut gate = InvariantGate::new(provider, Arc::clone(&log));
     engine
         .run_turn(
-            "dismiss",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("dismiss"),
             &mut gate,
             &mut tools,
             &clock,
@@ -845,11 +801,7 @@ async fn plan_mode_in_turn_review_flow() {
     let mut gate = InvariantGate::new(provider, Arc::clone(&log));
     engine
         .run_turn(
-            "implement",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("implement"),
             &mut gate,
             &mut tools,
             &clock,

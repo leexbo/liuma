@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use liuma_agent_loop::{
     CancelToken, ContextSection, LoopEngine, RequestHeader, SteerInput, ToolPort, ToolSet,
-    TurnOutcome,
+    TurnInputs, TurnOutcome,
 };
 use liuma_host::{JsonlBackend, LiumaConfig, MountSpec, PresetManifest};
 use liuma_llm::{HttpTransport, ProviderConfig};
@@ -984,7 +984,17 @@ where
         let clock = wall_clock;
         let outcome = engine
             .run_turn(
-                input, input_id, images, files, contexts, gate, tools, &clock, &mut sink,
+                TurnInputs {
+                    input,
+                    input_id,
+                    images,
+                    files,
+                    contexts,
+                },
+                gate,
+                tools,
+                &clock,
+                &mut sink,
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1026,7 +1036,9 @@ where
 }
 
 /// 网关 header 重建器:每 turn 前按日志态(plan 模式/活跃计划)重建 prompt
-pub fn header_rebuilder(parts: PromptParts) -> Box<dyn Fn(&EventLog) -> RequestHeader + Send> {
+pub fn header_rebuilder(
+    parts: PromptParts,
+) -> Box<dyn Fn(&EventLog) -> RequestHeader + Send + Sync> {
     Box::new(move |log| build_header(&parts, log))
 }
 

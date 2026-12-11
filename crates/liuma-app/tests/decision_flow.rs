@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use liuma_agent_loop::{LlmEvent, LoopEngine, RequestHeader, ToolSet};
+use liuma_agent_loop::{LlmEvent, LoopEngine, RequestHeader, ToolSet, TurnInputs};
 use liuma_decision::{DecisionError, FakeDecisionPort};
 use liuma_llm::{FakeProvider, InvariantGate};
 use liuma_session::EventLog;
@@ -77,11 +77,7 @@ async fn run(h: &mut Harness, input: &str) {
     };
     h.engine
         .run_turn(
-            input,
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new(input),
             &mut h.gate,
             &mut h.tools,
             &clock,
@@ -232,11 +228,7 @@ async fn stop_sentinel_continues_once_then_settles() {
     let mut no_tools = liuma_agent_loop::NoTools;
     engine
         .run_turn(
-            "finish the task",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("finish the task"),
             &mut gate_ref,
             &mut no_tools,
             &clock,

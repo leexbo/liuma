@@ -17,7 +17,7 @@
 use std::sync::{Arc, Mutex};
 
 use liuma_agent_loop::{
-    CancelToken, LlmTransport, LoopEngine, NoTools, RequestHeader, Summarizer, ToolPort,
+    CancelToken, LlmTransport, LoopEngine, NoTools, RequestHeader, Summarizer, ToolPort, TurnInputs,
 };
 use liuma_session::{EventEnvelope, EventLog, attribution_chain};
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ impl JsonRpcError {
 }
 
 /// header 重建器:每 turn 前按日志态(plan 模式/活跃计划)重建 prompt
-pub type HeaderRebuilder = Box<dyn Fn(&EventLog) -> RequestHeader + Send>;
+pub type HeaderRebuilder = Box<dyn Fn(&EventLog) -> RequestHeader + Send + Sync>;
 
 /// Gateway 计划评审通道:exit_plan_mode 的 turn 内阻塞评审(port 侧)
 /// + `approve`/`decline` RPC 直答。
@@ -527,11 +527,7 @@ impl<T: LlmTransport + Summarizer + Send, TOOLS: ToolPort + Send> Gateway<T, TOO
         let outcome = self
             .engine
             .run_turn(
-                input,
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new(input),
                 &mut self.transport,
                 &mut self.tools,
                 &clock,

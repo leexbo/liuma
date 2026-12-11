@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use liuma_agent_loop::{
     CancelToken, LlmEvent, LlmTransport, LoopEngine, LoopError, RequestHeader, SteerInput,
-    Summarizer, ToolCallRequest, ToolOutput, ToolPort, ToolPortObj,
+    Summarizer, ToolCallRequest, ToolOutput, ToolPort, ToolPortObj, TurnInputs,
 };
 use liuma_host::JsonlBackend;
 use liuma_llm::InvariantGate;
@@ -709,11 +709,7 @@ where
         }
     };
     let run = engine.run_turn(
-        prompt,
-        None,
-        &[],
-        &[],
-        &[],
+        TurnInputs::new(prompt),
         gate,
         tools,
         &|| {

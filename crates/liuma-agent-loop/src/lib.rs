@@ -25,7 +25,7 @@ pub mod value_judge;
 pub use cancel::CancelToken;
 pub use engine::{
     FoldOutcome, InstructionsProvider, InstructionsProviderFn, LoopEngine, LoopError, Phase,
-    SkillCatalogProvider, SkillGestureProvider, SteerInput, TurnOutcome,
+    SkillCatalogProvider, SkillGestureProvider, SteerInput, TurnInputs, TurnOutcome,
 };
 pub use hooks::{
     HookChain, HookPort, HookPortObj, PostToolVerdict, PreStepVerdict, PreToolVerdict, StopVerdict,

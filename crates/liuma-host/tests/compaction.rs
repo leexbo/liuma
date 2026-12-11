@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use liuma_agent_loop::{LlmEvent, LoopEngine, NoTools, RequestHeader};
+use liuma_agent_loop::{LlmEvent, LoopEngine, NoTools, RequestHeader, TurnInputs};
 use liuma_llm::{FakeProvider, InvariantGate};
 use liuma_session::{EventEnvelope, EventLog};
 use serde_json::json;
@@ -68,11 +68,7 @@ async fn fold_triggers_records_and_replays_without_recall() {
 
     engine
         .run_turn(
-            "continue",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("continue"),
             &mut gate,
             &mut NoTools,
             &|| 0_i64,
@@ -123,11 +119,7 @@ async fn fold_triggers_records_and_replays_without_recall() {
     let mut sink2 = |_ev: &EventEnvelope| {};
     engine2
         .run_turn(
-            "again",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("again"),
             &mut gate2,
             &mut NoTools,
             &|| 0_i64,
@@ -179,11 +171,7 @@ async fn oversized_tool_output_pruned_in_request_kept_in_log() {
     let mut sink = |_ev: &EventEnvelope| {};
     engine
         .run_turn(
-            "next",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("next"),
             &mut gate,
             &mut NoTools,
             &|| 0_i64,
@@ -487,11 +475,7 @@ async fn fold_emits_progress_phases_with_monotone_chars() {
         let mut sink = |ev: &EventEnvelope| seen.push(ev.clone());
         engine
             .run_turn(
-                "continue",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("continue"),
                 &mut gate,
                 &mut NoTools,
                 &|| 0_i64,
@@ -588,11 +572,7 @@ async fn fold_skipped_emits_no_progress() {
     let mut sink = |_ev: &EventEnvelope| {};
     engine
         .run_turn(
-            "continue",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("continue"),
             &mut gate,
             &mut NoTools,
             &|| 0_i64,
@@ -626,11 +606,7 @@ async fn summarize_failure_emits_failed_terminal() {
     let mut sink = |_ev: &EventEnvelope| {};
     engine
         .run_turn(
-            "continue",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("continue"),
             &mut gate,
             &mut NoTools,
             &|| 0_i64,

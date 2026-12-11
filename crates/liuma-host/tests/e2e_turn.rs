@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use liuma_agent_loop::{LlmEvent, LlmTransport, LoopEngine, Phase, RequestHeader};
+use liuma_agent_loop::{LlmEvent, LlmTransport, LoopEngine, Phase, RequestHeader, TurnInputs};
 use liuma_host::JsonlBackend;
 use liuma_llm::{FakeProvider, InvariantGate};
 use liuma_session::events::derive_messages;
@@ -49,11 +49,7 @@ async fn turn_e2e_record_first_and_replayable() {
 
     let outcome = engine
         .run_turn(
-            "hi",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("hi"),
             &mut gate,
             &mut liuma_agent_loop::NoTools,
             &clock,
@@ -180,11 +176,7 @@ async fn multi_turn_accumulates_history() {
 
     engine
         .run_turn(
-            "one",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("one"),
             &mut gate,
             &mut liuma_agent_loop::NoTools,
             &clock,
@@ -194,11 +186,7 @@ async fn multi_turn_accumulates_history() {
         .unwrap();
     engine
         .run_turn(
-            "two",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("two"),
             &mut gate,
             &mut liuma_agent_loop::NoTools,
             &clock,

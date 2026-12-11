@@ -216,7 +216,9 @@ async fn retry_plugin_semantics_on_around() {
 async fn bus_transport_end_to_end_with_retry_plugin() {
     // 完整插件管线:engine → 闸门 → BusTransport → 总线(重试插件 around)
     //   → 内层传输(前两次瞬态失败)。第三次成功,loop 拿到结果。
-    use liuma_agent_loop::{LlmEvent, LlmTransport, LoopEngine, RequestHeader, TransportError};
+    use liuma_agent_loop::{
+        LlmEvent, LlmTransport, LoopEngine, RequestHeader, TransportError, TurnInputs,
+    };
     use liuma_host::BusTransport;
     use liuma_llm::InvariantGate;
     use liuma_session::EventLog;
@@ -290,11 +292,7 @@ async fn bus_transport_end_to_end_with_retry_plugin() {
     let mut sink = |_ev: &liuma_session::EventEnvelope| {};
     let outcome = engine
         .run_turn(
-            "hi",
-            None,
-            &[],
-            &[],
-            &[],
+            TurnInputs::new("hi"),
             &mut gate,
             &mut liuma_agent_loop::NoTools,
             &clock,

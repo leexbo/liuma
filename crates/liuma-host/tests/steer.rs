@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use liuma_agent_loop::{
     LlmEvent, LlmTransport, LoopEngine, NoTools, RequestHeader, SteerInput, Summarizer,
-    TransportError, TurnOutcome,
+    TransportError, TurnInputs, TurnOutcome,
 };
 use liuma_session::{EventEnvelope, EventLog};
 use serde_json::Value;
@@ -93,11 +93,7 @@ fn run_engine(
         let mut transport = transport;
         engine
             .run_turn(
-                "hello",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hello"),
                 &mut transport,
                 &mut NoTools,
                 &clock,

@@ -214,8 +214,10 @@ pub struct LoopEngine {
     turn_starts: u64,
 }
 
-/// 每 step 重建 header 的回调类型(宿主注入;输入共享日志,产出新 header)
-pub type StepHeaderRebuilder = Box<dyn Fn(&EventLog) -> RequestHeader + Send>;
+/// 每 step 重建 header 的回调类型(宿主注入;输入共享日志,产出新 header)。
+/// 与其余回调端口同取 `Send + Sync`:引擎因此可跨线程共享
+/// (`run_turn` 的 future 可 spawn——分段的辅助方法持 `&self` 跨 await)
+pub type StepHeaderRebuilder = Box<dyn Fn(&EventLog) -> RequestHeader + Send + Sync>;
 
 /// 每步重扫 workspace 指令的回调类型(宿主注入;`&[String]` = 上步触碰路径)
 pub type InstructionsProviderFn = dyn Fn(&[String]) -> Option<Value> + Send + Sync;
@@ -257,6 +259,121 @@ fn route_label(route: &Value, other: &Value) -> String {
             .unwrap_or_default();
         format!("{provider}/{model}")
     }
+}
+
+/// 一个 turn 的输入(宿主提交面;整个 turn 不变)。收敛
+/// [`LoopEngine::run_turn`] 的位置实参:图片 / 文件附件与用户主动注入的
+/// 上下文,大多数调用点为空
+#[derive(Clone, Copy, Default)]
+pub struct TurnInputs<'a> {
+    /// 用户输入文本
+    pub input: &'a str,
+    /// 宿主预分配的消息 id(队列条目携带;重放稳定)。None = 引擎生成 v7
+    pub input_id: Option<&'a str>,
+    /// 图片附件(准入在宿主 prompt 侧完成,此处只携带持久引用)
+    pub images: &'a [liuma_attachment::ImageAttachmentRef],
+    /// 文件附件(与图片同形穿线,准入在宿主 prompt 侧)
+    pub files: &'a [liuma_attachment::FileAttachmentRef],
+    /// 用户主动注入的上下文条目(每步落档为 user/message;与宿主渲染的
+    /// runtime 快照、workspace 指令相互独立)
+    pub contexts: &'a [Value],
+}
+
+impl<'a> TurnInputs<'a> {
+    /// 纯文本输入(无附件、无上下文;id 由引擎生成)
+    pub fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            ..Self::default()
+        }
+    }
+}
+
+/// run_turn 内跨步的状态:turn 级不变的输入与开场算出的量,step 的各
+/// 阶段读写。与 [`LoopEngine`] 分开借用——各阶段同时需要引擎状态与它们
+struct TurnState<'a> {
+    input: &'a str,
+    /// 本 turn 真实用户消息的持久 id(宿主预分配,或开场时生成 v7)
+    input_id: String,
+    images: &'a [liuma_attachment::ImageAttachmentRef],
+    files: &'a [liuma_attachment::FileAttachmentRef],
+    contexts: &'a [Value],
+    /// 本 turn 序号(hooks 的 turn 实参;日志内历史 turn/start 数 + 1)
+    hook_turn_no: u64,
+    /// 开场算出、随首步真实用户消息之后落档的一次性通告(路由 / 模式
+    /// 切换;liuma 既有注入行形态,随日志回放)
+    pending_notices: Vec<Value>,
+    /// 真实用户消息是否已落档(仅首步,1 条)
+    first_user_committed: bool,
+    /// 跨步累积的归因锚:首步 = 真实用户消息 seq;后续步若有 steer 认领
+    /// 则更新为该步首 steer seq,否则沿用(整个 turn 的请求与折叠都归因
+    /// 到触发它的 user/message)
+    turn_anchor: u64,
+}
+
+impl<'a> TurnState<'a> {
+    fn new(inputs: TurnInputs<'a>) -> Self {
+        Self {
+            input: inputs.input,
+            // 消息 id 持久入档(重放稳定;steer/队列条目携带宿主预分配 id,
+            // 普通输入在此生成 v7)。记录优先:与事件同一条 commit 路径
+            input_id: match inputs.input_id {
+                Some(id) => id.to_string(),
+                None => uuid::Uuid::now_v7().to_string(),
+            },
+            images: inputs.images,
+            files: inputs.files,
+            contexts: inputs.contexts,
+            hook_turn_no: 0,
+            pending_notices: Vec::new(),
+            first_user_committed: false,
+            turn_anchor: 0,
+        }
+    }
+}
+
+/// 开场结果:UserPromptSubmit 钩子拒绝 ⇒ turn 以 blocked 收尾、无 step;
+/// 否则带上 turn/start 的 seq 进入 step 循环
+enum TurnOpening {
+    /// 钩子拒绝:turn/end 已落档,运行态已复位
+    Blocked(TurnOutcome),
+    /// turn/start 的 seq(turn 结果 seq 区间下界)
+    Open(u64),
+}
+
+/// step 内一个阶段的结果:带着产出「继续」,或取消安全点已温和收尾
+/// (turn/end cancelled 已落档)——turn 就此结束,调用方原样返回
+enum Proceed<T> {
+    /// 阶段完成,产出交给下一步
+    Next(T),
+    /// 取消安全点已收尾(turn/end cancelled 已落档):turn 就此结束
+    Cancelled(TurnOutcome),
+}
+
+/// 折叠调用的实参:自动 / 溢出 / 手动三条路径同形,只有触发来源、门槛
+/// 与归因锚不同(见 [`LoopEngine::fold_once`])。日志由调用方另传
+struct FoldArgs<'a, T> {
+    /// 触发来源(审计与台账的归因;与门槛分开)
+    trigger: FoldTrigger,
+    /// 压力阈值 tokens:Some = 自动(量测低于即跳过),None = 手动
+    threshold: Option<u64>,
+    /// 保留尾 tokens
+    retain: u64,
+    transport: &'a mut T,
+    header: &'a RequestHeader,
+    /// 归因锚(自动 / 溢出 = 触发本 turn 的 user/message;手动 = None)
+    anchor: Option<u64>,
+    clock: &'a (dyn Fn() -> i64 + Send + Sync),
+    sink: &'a mut (dyn FnMut(&EventEnvelope) + Send),
+    /// 折叠价值裁定端口(None = 不咨询)
+    judge: Option<&'a dyn crate::value_judge::ValueJudge>,
+}
+
+/// 一次出网请求的信封:模型可见面(header + messages)。宿主闸门在传输
+/// 边界拿同一对入参做内容级校验(E1)
+struct Request<'a> {
+    header: &'a RequestHeader,
+    messages: &'a Value,
 }
 
 impl LoopEngine {
@@ -638,6 +755,26 @@ impl LoopEngine {
         Ok(seq)
     }
 
+    /// 注入行落档(宿主 provider 产出的载荷统一走这里):缺 id 才补 v7,
+    /// 提交无条件。两件事曾纠缠成「缺 id 才提交」——自带 id 的载荷被
+    /// 静默丢弃,模型看不到那份指令(回归锁:`streaming_tests::
+    /// injected_payload_with_existing_id_is_committed`)。返回注入行 seq
+    fn commit_injected(
+        log: &Mutex<EventLog>,
+        mut payload: Value,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+    ) -> Result<u64, LoopError> {
+        if payload.get("id").and_then(|v| v.as_str()).is_none() {
+            payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
+        }
+        Self::commit(
+            log,
+            EventEnvelope::new("user/message", clock(), payload),
+            sink,
+        )
+    }
+
     /// 流式消费一个请求:transport 逐事件送 channel,主循环 select 逐条
     /// commit + sink(chunk 到达即落档广播 → 前端逐 token)。
     /// 回调侧只捕获 owned tx(零借用,规避 async fn 嵌套闭包生命周期限制
@@ -646,17 +783,16 @@ impl LoopEngine {
     /// 取消安全点在**每个到达事件**上:令牌置位即断流(丢弃 stream
     /// future = HTTP 请求随之中止)并温和收尾——此前只在 step 边界检查,
     /// 长 LLM 流期间取消按钮形同虚设(「点击长时间无响应」)。
-    #[allow(clippy::too_many_arguments)]
     async fn consume_stream<T: LlmTransport + Send>(
         transport: &mut T,
-        header: &RequestHeader,
-        messages: &Value,
+        request: Request<'_>,
         log: &Mutex<EventLog>,
         clock: &(dyn Fn() -> i64 + Send + Sync),
         sink: &mut (dyn FnMut(&EventEnvelope) + Send),
         acc: &mut StreamAcc,
         cancel: &CancelToken,
     ) -> Result<(), LoopError> {
+        let Request { header, messages } = request;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LlmEvent>();
         let stream_fut = transport.stream_events(header, messages, tx);
         tokio::pin!(stream_fut);
@@ -832,14 +968,9 @@ impl LoopEngine {
     /// 运行态(inbox/phase)——否则传输悬挂/失败后日志悬着未闭合的
     /// step/start,且 phase 停留 Running 使后续 turn 永久 Busy。
     /// Cancelled 例外:软取消路径已落档 turn/end(cancelled)。
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn<T, TOOLS>(
         &mut self,
-        input: &str,
-        input_id: Option<&str>,
-        images: &[liuma_attachment::ImageAttachmentRef],
-        files: &[liuma_attachment::FileAttachmentRef],
-        contexts: &[Value],
+        inputs: TurnInputs<'_>,
         transport: &mut T,
         tools: &mut TOOLS,
         clock: &(dyn Fn() -> i64 + Send + Sync),
@@ -853,9 +984,7 @@ impl LoopEngine {
             return Err(LoopError::Busy);
         }
         match self
-            .run_turn_inner(
-                input, input_id, images, files, contexts, transport, tools, clock, sink,
-            )
+            .run_turn_inner(inputs, transport, tools, clock, sink)
             .await
         {
             Ok(outcome) => Ok(outcome),
@@ -888,15 +1017,15 @@ impl LoopEngine {
         }
     }
 
-    /// run_turn 主体(错误退场见 [`Self::run_turn`] 文档)
-    #[allow(clippy::too_many_arguments)]
+    /// run_turn 主体(错误退场见 [`Self::run_turn`] 文档)。分段:
+    /// [`Self::open_turn`] 开场 → step 循环([`Self::inject_step_inputs`]
+    /// 步内注入 → [`Self::request_with_retries`] 出网重试 →
+    /// [`Self::run_tool_calls`] 工具执行)→ [`Self::close_turn`] 收尾。
+    /// 落档顺序是重放契约:五段都只经 [`Self::commit`] 写入,段内顺序与
+    /// 拆分前逐一相同
     async fn run_turn_inner<T, TOOLS>(
         &mut self,
-        input: &str,
-        input_id: Option<&str>,
-        images: &[liuma_attachment::ImageAttachmentRef],
-        files: &[liuma_attachment::FileAttachmentRef],
-        contexts: &[Value],
+        inputs: TurnInputs<'_>,
         transport: &mut T,
         tools: &mut TOOLS,
         clock: &(dyn Fn() -> i64 + Send + Sync),
@@ -906,17 +1035,130 @@ impl LoopEngine {
         T: LlmTransport + crate::summarizer::Summarizer + Send,
         TOOLS: crate::tools::ToolPort,
     {
-        self.inbox.push(input.to_string());
+        let mut turn = TurnState::new(inputs);
+        let seq_start = match self.open_turn(&mut turn, tools, clock, sink).await? {
+            // 钩子拒绝:turn/end 已落档,运行态已复位
+            TurnOpening::Blocked(outcome) => return Ok(outcome),
+            TurnOpening::Open(seq_start) => seq_start,
+        };
+
+        // 唯一落到收尾的路径是 break(无 tool_calls)
+        let final_assistant = loop {
+            // 安全点:step 边界(软取消;turn/end 记录 cancelled 归因)
+            if self.cancel.is_cancelled() {
+                return Self::stop_cancelled(&self.log, clock, sink);
+            }
+            Self::commit(
+                &self.log,
+                EventEnvelope::new("step/start", clock(), serde_json::json!({})),
+                sink,
+            )?;
+
+            self.rebuild_header(tools);
+            self.inject_step_inputs(&mut turn, clock, sink).await?;
+            // 历史折叠:上下文量测越压力阈值 → 一次性摘要(记录优先:
+            // audit → 调用 → compaction/summary 落档;重放读记录不重调)。
+            // turn_anchor = 本 turn 首条 claimed 的归因锚。
+            Self::fold_once(
+                &self.log,
+                FoldArgs {
+                    trigger: FoldTrigger::Auto,
+                    threshold: Some(self.fold_threshold_tokens),
+                    retain: self.fold_retain_tokens,
+                    transport: &mut *transport,
+                    header: &self.header,
+                    anchor: Some(turn.turn_anchor),
+                    clock,
+                    sink: &mut *sink,
+                    judge: self.value_judge.as_deref(),
+                },
+            )
+            .await?;
+
+            // 模型可见消息 = 日志投影 + 显式策略栈(裁剪/折叠;唯一来源,
+            // 闸门期望侧共用同一函数——不变式比对的两侧同一实现)。
+            // 溢出重试会在折叠后重新派生,故为 mut。
+            let mut messages = self.visible_messages()?;
+
+            let acc = match self
+                .request_with_retries(&turn, transport, clock, sink, &mut messages)
+                .await?
+            {
+                Proceed::Next(acc) => acc,
+                // 取消安全点已温和收尾(turn/end cancelled 已落档)
+                Proceed::Cancelled(outcome) => return Ok(outcome),
+            };
+            let message_content = acc
+                .final_message
+                .as_ref()
+                .map(|m| m["content"].as_str().unwrap_or_default().to_string())
+                .unwrap_or_else(|| acc.assistant_text.clone());
+            let tool_calls: Vec<Value> = acc
+                .final_message
+                .as_ref()
+                .and_then(|m| m["tool_calls"].as_array().cloned())
+                .unwrap_or_default();
+
+            // assistant/message:内容 + tool_calls(派生面透传,记录 ⟺ 可见)
+            // assistant/message 落档携带持久消息 id(v7;消息反馈定位 key;
+            // 不兼容旧日志,开发期只做最优实现)
+            let mut message_data = serde_json::json!({
+                "content": message_content,
+                "id": uuid::Uuid::now_v7().to_string(),
+            });
+            if !tool_calls.is_empty() {
+                message_data["tool_calls"] = serde_json::json!(tool_calls);
+            }
+            let assistant_seq = Self::commit(
+                &self.log,
+                EventEnvelope::new("assistant/message", clock(), message_data),
+                sink,
+            )?;
+
+            if tool_calls.is_empty() {
+                // 流式期间到达的 steer / Stop 钩子要求继续:turn 延续下一 step
+                if self.turn_continues(&turn, clock, sink).await? {
+                    continue;
+                }
+                break message_content; // 模型不再调用工具:turn 收尾(正常终止,无步数上限)
+            }
+            // 有工具调用则继续下一 step(循环无上限,取消令牌是失控兜底)
+            match self
+                .run_tool_calls(&turn, tools, clock, sink, assistant_seq, &tool_calls)
+                .await?
+            {
+                Proceed::Next(()) => {}
+                // 工具执行前的取消安全点已温和收尾
+                Proceed::Cancelled(outcome) => return Ok(outcome),
+            };
+            Self::commit(
+                &self.log,
+                EventEnvelope::new("step/end", clock(), serde_json::json!({})),
+                sink,
+            )?;
+        };
+        self.close_turn(clock, sink, seq_start, final_assistant)
+            .await
+    }
+
+    /// 开场:入队 → 置运行态 → 工具声明注入 header → 路由 / 模式切换
+    /// 通告(挂起到首步)→ turn/start → 工作区快照基线 → UserPromptSubmit
+    /// 钩子。turn 序号与 Translator 计数同源
+    async fn open_turn<TOOLS>(
+        &mut self,
+        turn: &mut TurnState<'_>,
+        tools: &mut TOOLS,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+    ) -> Result<TurnOpening, LoopError>
+    where
+        TOOLS: crate::tools::ToolPort,
+    {
+        self.inbox.push(turn.input.to_string());
         self.phase = Phase::Running;
         // 工具声明随 turn 注入 header(工具集来自宿主装配,不是会话日志派生)
         self.header.tools = tools.specs();
 
-        // 消息 id 持久入档(重放稳定;steer/队列条目携带宿主预分配 id,
-        // 普通输入在此生成 v7)。记录优先:与事件同一条 commit 路径。
-        let input_id = match input_id {
-            Some(id) => id.to_string(),
-            None => uuid::Uuid::now_v7().to_string(),
-        };
         // 路由事实层 + [model changed] 通告:
         // 基线 = 日志内最近一条已落档 turn/start 的 route,对比本回合生效
         // 路由——provider+model 变化才注入,首轮(基线缺席)= initial 不
@@ -925,7 +1167,7 @@ impl LoopEngine {
         // repeats the notice)
         let turn_route = self.turn_route.clone();
         let baseline_route = Self::last_turn_route(&self.log);
-        let mut pending_notices: Vec<Value> = Vec::new();
+        let pending_notices = &mut turn.pending_notices;
         if let (Some(prev), Some(next)) = (&baseline_route, &turn_route)
             && prev != next
         {
@@ -969,10 +1211,10 @@ impl LoopEngine {
         // (本 turn 的 turn/start 已落档并递增维护字段,计数即本 turn
         // 序号——原全日志 filter().count() 每轮 O(n))
         self.turn_starts += 1;
-        let hook_turn_no: u64 = self.turn_starts;
+        turn.hook_turn_no = self.turn_starts;
         if let Some(hooks) = &self.hook_port
             && let crate::hooks::PreStepVerdict::Reject =
-                hooks.on_prompt_submit(input, hook_turn_no).await
+                hooks.on_prompt_submit(turn.input, turn.hook_turn_no).await
         {
             let seq_end = Self::commit(
                 &self.log,
@@ -981,718 +1223,666 @@ impl LoopEngine {
             )?;
             self.inbox.clear();
             self.phase = Phase::Idle;
-            return Ok(TurnOutcome {
+            return Ok(TurnOpening::Blocked(TurnOutcome {
                 assistant_message: String::new(),
                 seq_range: (seq_start, seq_end),
+            }));
+        }
+        Ok(TurnOpening::Open(seq_start))
+    }
+
+    /// 每 step 重建 header(非 async;工具声明重建后由引擎重注)
+    fn rebuild_header<TOOLS>(&mut self, tools: &mut TOOLS)
+    where
+        TOOLS: crate::tools::ToolPort,
+    {
+        // 每 step 重建 header(per-request 组装):turn 中途落档的
+        // 状态事件(计划批准切 standard)立即生效于下一步提示词段。
+        // 工具声明不来自日志——重建后由引擎重注。恢复式取锁(中毒也
+        // 取回原值重建;此前 .ok() 把中毒当成「无重建器」)。
+        let rebuilt = match self.header_rebuilder.as_ref() {
+            Some(rebuild) => {
+                let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
+                Some(rebuild(&l))
+            }
+            None => None,
+        };
+        if let Some(header) = rebuilt {
+            self.header = header;
+            self.header.tools = tools.specs();
+        }
+    }
+
+    /// 步内注入(step/start 之后):steer 认领 → 真实用户消息(仅首步)
+    /// → 宿主 provider 的各路注入行,全部落档为 user/message
+    async fn inject_step_inputs(
+        &mut self,
+        turn: &mut TurnState<'_>,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+    ) -> Result<(), LoopError> {
+        // step/start 之后:①认领 steer(claimed)→ ②真实用户消息(仅首步,
+        // 1 条)→ ③注入上下文(每步经 projection,
+        // 文本变才生成)。全部落档为 user/message。
+        // 同一步内 steer claims 先、真实用户次(drain 顺序:
+        // next-step 先,next-turn 后)。
+        // 本步用户面文本(真实用户消息)随步收集,供 `/name` 手势
+        // 扫描(step 末统一处理;宿主注入的染色消息不参与)。
+        let mut step_user_texts: Vec<String> = Vec::new();
+        let steer_claims = self.claim_steered(clock, sink)?;
+        if let Some((first, _, _)) = steer_claims.first() {
+            turn.turn_anchor = *first;
+        }
+        for (_, text, plain) in &steer_claims {
+            if *plain {
+                step_user_texts.push(text.clone());
+            }
+        }
+        if !turn.first_user_committed {
+            // 真实用户消息(仅首步):作为本步 claimed 一员,step/start 后落档。
+            // 来源染色:宿主认领带 source 的条目(结算通知)时随
+            // 消息落档;缺省 = 真实用户,载荷不带 source(与既有日志同形)。
+            let tinted = self.pending_input_source.take();
+            let plain_user = tinted
+                .as_ref()
+                .and_then(|s| s["kind"].as_str())
+                .map(|k| k == "user")
+                .unwrap_or(true);
+            let mut user_payload = serde_json::json!({
+                "content": liuma_attachment::message_content(turn.input, turn.images, turn.files),
+                "id": turn.input_id,
             });
+            if let Some(src) = tinted {
+                user_payload["source"] = src;
+            }
+            let user_seq = Self::commit(
+                &self.log,
+                EventEnvelope::new("user/message", clock(), user_payload),
+                sink,
+            )?;
+            // 路由/模式切换通告(一次性,紧跟用户输入;追加为
+            // pre-step 末条,liuma 既有注入行形态落档,随日志回放)
+            for payload in std::mem::take(&mut turn.pending_notices) {
+                Self::commit_injected(&self.log, payload, clock, sink)?;
+            }
+            turn.first_user_committed = true;
+            if plain_user {
+                step_user_texts.push(turn.input.to_string());
+            }
+            // 若本步无 steer,真实用户消息即本 turn 首条 claimed(锚点);
+            // 有 steer 则保持 steer 为首锚。
+            if turn.turn_anchor == 0 {
+                turn.turn_anchor = user_seq;
+            }
+        }
+        // 注入上下文(每步判断;文本变才生成)。
+        // step 级投影每步调用;此处为当前 turn 级 contexts 透传。
+        for ctx in turn.contexts {
+            let mut payload = ctx.clone();
+            if payload.get("source").is_none() {
+                payload["source"] = serde_json::json!({ "kind": "context" });
+            }
+            Self::commit_injected(&self.log, payload, clock, sink)?;
         }
 
-        // 首步消息组装输入:真实用户消息在 step/start 之后落档——真实
-        // 用户消息与 steer 都是该步的 claimed,注入上下文随后,都在
-        // step/start 之后。
-        let mut first_user_committed = false;
-        // 跨步累积的归因锚:首步 = 真实用户消息 seq;后续步若有 steer 认领则
-        // 更新为该步首 steer seq,否则沿用(整个 turn 的请求都归因到触发它
-        // 的 user/message——请求/折叠都归因到该 turn 的用户输入)。
-        let mut turn_anchor = 0u64;
+        // workspace 指令注入(每步重扫;紧跟用户输入、先于
+        // runtime context)。差分/缓存/预算在
+        // 宿主 InstructionRuntimeState;触碰路径随本次消费传入。
+        if let Some(provider) = &self.instructions_provider {
+            let touches = std::mem::take(&mut self.pending_touches);
+            if let Some(payload) = provider(&touches) {
+                Self::commit_injected(&self.log, payload, clock, sink)?;
+            }
+        }
 
-        // 唯一落到收尾的路径是 break(无 tool_calls),必已赋值
-        let final_assistant;
+        // 投影快照注入(每步;文本变才生成)。
+        // runtime 快照(sandbox/approval 策略)经宿主渲染回调交投影去重;
+        // 用户主动注入的 contexts 走上面的循环,两者独立。
+        if let Some(provider) = &self.context_provider
+            && let Some((current, sections)) = provider()
+        {
+            // 折叠遮蔽命中 retained 时先失效(读日志判定;refresh_fold
+            // 只看 compaction/summary,定向收集免整表展开)。守卫限定
+            // 在块内:下方 commit 会再次取同一把锁,同线程重入即死锁
+            {
+                let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
+                let snap = l.collect_of_types(&["compaction/summary"]);
+                self.projection.refresh_fold(&snap);
+            }
+            if let Some((payload, _text)) = self.projection.project(&current, &sections) {
+                let injected_seq = Self::commit_injected(&self.log, payload, clock, sink)?;
+                // 观察注入事件,retained 更新为新快照(seq/text)
+                let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ev) = l.get(injected_seq) {
+                    self.projection.observe_event(&ev);
+                }
+            }
+        }
+
+        // skill 目录注入(每步;宿主 digest 幂等,变化才 Some)。排
+        // runtime 快照之后、手势之前——序:背景(workspace 规则、
+        // runtime 策略、目录)在前。仅首个 pre-step 发布 + 变化整条
+        // 替换;「模型只见一份」由 liuma-session 派生层保留最新一条达成。
+        if let Some(provider) = &self.skill_catalog_provider
+            && let Some(payload) = provider()
+        {
+            Self::commit_injected(&self.log, payload, clock, sink)?;
+        }
+
+        // skill 手势注入(仅本步有真实用户消息时;载荷排在全部注入
+        // 最后——模型要执行的材料最贴近它的回答)。
+        if let Some(provider) = &self.skill_gesture_provider
+            && !step_user_texts.is_empty()
+        {
+            for payload in provider(&step_user_texts) {
+                Self::commit_injected(&self.log, payload, clock, sink)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 出网,失败自动重试(每次尝试一对 audit/call request /
+    /// request-done;上下文超长先强制折叠再重试一次)。
+    /// `messages` 是请求面:溢出折叠后原地刷新
+    async fn request_with_retries<T>(
+        &mut self,
+        turn: &TurnState<'_>,
+        transport: &mut T,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+        messages: &mut Value,
+    ) -> Result<Proceed<StreamAcc>, LoopError>
+    where
+        T: LlmTransport + crate::summarizer::Summarizer + Send,
+    {
+        // E5 审计:跨边界调用(llm 出网)记录优先——先落日志再出网,
+        // 归因指向触发本 turn 的 user/message。
+        // 出网(失败自动重试):每次尝试一对
+        // audit/call request/request-done。可重试失败(TRANSPORT/TIMEOUT/
+        // SERVER/RATE_LIMIT/空响应/流内失败帧)→ llm/retry 落档 → 可取消
+        // 退避 → llm/retry-started → 重发同一步完整请求;不可重试或耗尽
+        // → LoopError 退场(run_turn 统一落 turn/error)。
+        // 记录优先的偏差处置:失败尝试已落档的部分 chunk 由
+        // assistant/stream-reset(ignorable)标记丢弃,投影与重放据此
+        // 清空残段(日志只追加,重发前以丢弃标记达成同一可见语义)。
+        let mut acc = StreamAcc::default();
+        let mut attempt: u32 = 0;
+        // 上下文超长强制压缩后重试(每步一次)
+        let mut overflow_retried = false;
         loop {
-            // 安全点:step 边界(软取消;turn/end 记录 cancelled 归因)
-            if self.cancel.is_cancelled() {
-                return Self::stop_cancelled(&self.log, clock, sink);
+            attempt += 1;
+            // 信封变更时附带完整快照(systemPrompt 全文 + tools 全量目录;
+            // 不变则省略防膨胀):轨迹 SYSTEM 详情(System Prompt/Tools/
+            // Diff)与工具 Schema 页的数据面(headerEquals 去重:
+            // 重试的请求信封不变,自然去重)
+            let envelope_changed = self.logged_header.as_ref() != Some(&self.header);
+            let mut audit_detail = serde_json::json!({
+                "model": self.header.model,
+                "messages": messages.as_array().map(|a| a.len()).unwrap_or(0),
+                // 请求 Options 面板(轨迹详情)数据源:推理等级
+                "reasoningEffort": self.header.reasoning_effort,
+                // 上下文构成面板数据源(UI ContextMeter 分段条):
+                // system/tools 字符长度,重放可复算,不随实现丢失
+                "systemChars": self.header.system.chars().count(),
+                "toolsChars": serde_json::to_string(&self.header.tools)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0),
+            });
+            if envelope_changed {
+                audit_detail["systemPrompt"] = serde_json::json!(self.header.system);
+                audit_detail["tools"] = serde_json::json!(self.header.tools);
+                self.logged_header = Some(self.header.clone());
             }
             Self::commit(
                 &self.log,
-                EventEnvelope::new("step/start", clock(), serde_json::json!({})),
+                audit_call_event(
+                    clock(),
+                    BOUNDARY_LLM,
+                    "request",
+                    audit_detail,
+                    vec![turn.turn_anchor],
+                ),
                 sink,
             )?;
 
-            // 每 step 重建 header(per-request 组装):turn 中途落档的
-            // 状态事件(计划批准切 standard)立即生效于下一步提示词段。
-            // 工具声明不来自日志——重建后由引擎重注。恢复式取锁(中毒也
-            // 取回原值重建;此前 .ok() 把中毒当成「无重建器」)。
-            let rebuilt = match self.header_rebuilder.as_ref() {
-                Some(rebuild) => {
-                    let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
-                    Some(rebuild(&l))
-                }
-                None => None,
-            };
-            if let Some(header) = rebuilt {
-                self.header = header;
-                self.header.tools = tools.specs();
-            }
-
-            // step/start 之后:①认领 steer(claimed)→ ②真实用户消息(仅首步,
-            // 1 条)→ ③注入上下文(每步经 projection,
-            // 文本变才生成)。全部落档为 user/message。
-            // 同一步内 steer claims 先、真实用户次(drain 顺序:
-            // next-step 先,next-turn 后)。
-            // 本步用户面文本(真实用户消息)随步收集,供 `/name` 手势
-            // 扫描(step 末统一处理;宿主注入的染色消息不参与)。
-            let mut step_user_texts: Vec<String> = Vec::new();
-            let steer_claims = self.claim_steered(clock, sink)?;
-            if let Some((first, _, _)) = steer_claims.first() {
-                turn_anchor = *first;
-            }
-            for (_, text, plain) in &steer_claims {
-                if *plain {
-                    step_user_texts.push(text.clone());
-                }
-            }
-            if !first_user_committed {
-                // 真实用户消息(仅首步):作为本步 claimed 一员,step/start 后落档。
-                // 来源染色:宿主认领带 source 的条目(结算通知)时随
-                // 消息落档;缺省 = 真实用户,载荷不带 source(与既有日志同形)。
-                let tinted = self.pending_input_source.take();
-                let plain_user = tinted
-                    .as_ref()
-                    .and_then(|s| s["kind"].as_str())
-                    .map(|k| k == "user")
-                    .unwrap_or(true);
-                let mut user_payload = serde_json::json!({
-                    "content": liuma_attachment::message_content(input, images, files),
-                    "id": input_id,
-                });
-                if let Some(src) = tinted {
-                    user_payload["source"] = src;
-                }
-                let user_seq = Self::commit(
-                    &self.log,
-                    EventEnvelope::new("user/message", clock(), user_payload),
-                    sink,
-                )?;
-                // 路由/模式切换通告(一次性,紧跟用户输入;追加为
-                // pre-step 末条,liuma 既有注入行形态落档,随日志回放)
-                for mut payload in std::mem::take(&mut pending_notices) {
-                    payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                    Self::commit(
-                        &self.log,
-                        EventEnvelope::new("user/message", clock(), payload),
-                        sink,
-                    )?;
-                }
-                first_user_committed = true;
-                if plain_user {
-                    step_user_texts.push(input.to_string());
-                }
-                // 若本步无 steer,真实用户消息即本 turn 首条 claimed(锚点);
-                // 有 steer 则保持 steer 为首锚。
-                if turn_anchor == 0 {
-                    turn_anchor = user_seq;
-                }
-            }
-            // 注入上下文(每步判断;文本变才生成)。
-            // step 级投影每步调用;此处为当前 turn 级 contexts 透传。
-            for ctx in contexts {
-                let mut payload = ctx.clone();
-                if payload.get("id").and_then(|v| v.as_str()).is_none() {
-                    payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                }
-                if payload.get("source").is_none() {
-                    payload["source"] = serde_json::json!({ "kind": "context" });
-                }
-                Self::commit(
-                    &self.log,
-                    EventEnvelope::new("user/message", clock(), payload),
-                    sink,
-                )?;
-            }
-
-            // workspace 指令注入(每步重扫;紧跟用户输入、先于
-            // runtime context)。差分/缓存/预算在
-            // 宿主 InstructionRuntimeState;触碰路径随本次消费传入。
-            if let Some(provider) = &self.instructions_provider {
-                let touches = std::mem::take(&mut self.pending_touches);
-                if let Some(mut payload) = provider(&touches) {
-                    // 缺 id 才补;提交无条件(此前 let 链把补 id 的条件
-                    // 带进了提交,自带 id 的载荷被静默丢弃)
-                    if payload.get("id").and_then(|v| v.as_str()).is_none() {
-                        payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                    }
-                    Self::commit(
-                        &self.log,
-                        EventEnvelope::new("user/message", clock(), payload),
-                        sink,
-                    )?;
-                }
-            }
-
-            // 投影快照注入(每步;文本变才生成)。
-            // runtime 快照(sandbox/approval 策略)经宿主渲染回调交投影去重;
-            // 用户主动注入的 contexts 走上面的循环,两者独立。
-            if let Some(provider) = &self.context_provider
-                && let Some((current, sections)) = provider()
-            {
-                // 折叠遮蔽命中 retained 时先失效(读日志判定;refresh_fold
-                // 只看 compaction/summary,定向收集免整表展开)。守卫限定
-                // 在块内:下方 commit 会再次取同一把锁,同线程重入即死锁
-                {
-                    let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
-                    let snap = l.collect_of_types(&["compaction/summary"]);
-                    self.projection.refresh_fold(&snap);
-                }
-                if let Some((mut payload, _text)) = self.projection.project(&current, &sections) {
-                    if payload.get("id").and_then(|v| v.as_str()).is_none() {
-                        payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                    }
-                    let injected_seq = Self::commit(
-                        &self.log,
-                        EventEnvelope::new("user/message", clock(), payload),
-                        sink,
-                    )?;
-                    // 观察注入事件,retained 更新为新快照(seq/text)
-                    let l = self.log.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(ev) = l.get(injected_seq) {
-                        self.projection.observe_event(&ev);
-                    }
-                }
-            }
-
-            // skill 目录注入(每步;宿主 digest 幂等,变化才 Some)。排
-            // runtime 快照之后、手势之前——序:背景(workspace 规则、
-            // runtime 策略、目录)在前。仅首个 pre-step 发布 + 变化整条
-            // 替换;「模型只见一份」由 liuma-session 派生层保留最新一条达成。
-            if let Some(provider) = &self.skill_catalog_provider
-                && let Some(mut payload) = provider()
-            {
-                if payload.get("id").and_then(|v| v.as_str()).is_none() {
-                    payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                }
-                Self::commit(
-                    &self.log,
-                    EventEnvelope::new("user/message", clock(), payload),
-                    sink,
-                )?;
-            }
-
-            // skill 手势注入(仅本步有真实用户消息时;载荷排在全部注入
-            // 最后——模型要执行的材料最贴近它的回答)。
-            if let Some(provider) = &self.skill_gesture_provider
-                && !step_user_texts.is_empty()
-            {
-                for mut payload in provider(&step_user_texts) {
-                    if payload.get("id").and_then(|v| v.as_str()).is_none() {
-                        payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                    }
-                    Self::commit(
-                        &self.log,
-                        EventEnvelope::new("user/message", clock(), payload),
-                        sink,
-                    )?;
-                }
-            }
-
-            // 历史折叠:上下文量测越压力阈值 → 一次性摘要(记录优先:
-            // audit → 调用 → compaction/summary 落档;重放读记录不重调)。
-            // turn_anchor = 本 turn 首条 claimed 的归因锚。
-            Self::maybe_fold(
-                &self.log,
-                FoldTrigger::Auto,
-                self.fold_threshold_tokens,
-                self.fold_retain_tokens,
+            // 出网:宿主闸门在此做内容级校验(E1)。
+            // 流式路径:transport 逐事件回调,每个 chunk 立即落档 + sink → 前端逐 token
+            let llm_t0 = clock();
+            let consumed = Self::consume_stream(
                 transport,
-                &self.header,
-                turn_anchor,
+                Request {
+                    header: &self.header,
+                    messages: &*messages,
+                },
+                &self.log,
                 clock,
                 sink,
-                self.value_judge.as_deref(),
+                &mut acc,
+                &self.cancel,
             )
-            .await?;
+            .await;
+            let llm_duration_ms = clock() - llm_t0;
+            // Cancelled 直通必须先于下方取消安全点:consume_stream 的
+            // 取消臂已温和收尾(turn/end 已落档),安全点若对同一次取消
+            // 再收一次 = 日志相邻两条 turn/end(同毫秒同数据),桌面
+            // 「已中断」行重复显示
+            if matches!(consumed, Err(LoopError::Cancelled)) {
+                return Err(LoopError::Cancelled);
+            }
+            // 安全点:出网返回后(取消在等待期间触发、流恰好正常结束
+            // 的窗口;内层未收尾时由这里收)
+            if self.cancel.is_cancelled() {
+                return Ok(Proceed::Cancelled(Self::stop_cancelled(
+                    &self.log, clock, sink,
+                )?));
+            }
 
-            // 模型可见消息 = 日志投影 + 显式策略栈(裁剪/折叠;唯一来源,
-            // 闸门期望侧共用同一函数——不变式比对的两侧同一实现)。
-            // 溢出重试会在折叠后重新派生,故为 mut。
-            let mut messages = self.visible_messages()?;
-
-            // E5 审计:跨边界调用(llm 出网)记录优先——先落日志再出网,
-            // 归因指向触发本 turn 的 user/message。
-            // 出网(失败自动重试):每次尝试一对
-            // audit/call request/request-done。可重试失败(TRANSPORT/TIMEOUT/
-            // SERVER/RATE_LIMIT/空响应/流内失败帧)→ llm/retry 落档 → 可取消
-            // 退避 → llm/retry-started → 重发同一步完整请求;不可重试或耗尽
-            // → LoopError 退场(run_turn 统一落 turn/error)。
-            // 记录优先的偏差处置:失败尝试已落档的部分 chunk 由
-            // assistant/stream-reset(ignorable)标记丢弃,投影与重放据此
-            // 清空残段(日志只追加,重发前以丢弃标记达成同一可见语义)。
-            let mut acc = StreamAcc::default();
-            let mut attempt: u32 = 0;
-            // 上下文超长强制压缩后重试(每步一次)
-            let mut overflow_retried = false;
-            loop {
-                attempt += 1;
-                // 信封变更时附带完整快照(systemPrompt 全文 + tools 全量目录;
-                // 不变则省略防膨胀):轨迹 SYSTEM 详情(System Prompt/Tools/
-                // Diff)与工具 Schema 页的数据面(headerEquals 去重:
-                // 重试的请求信封不变,自然去重)
-                let envelope_changed = self.logged_header.as_ref() != Some(&self.header);
-                let mut audit_detail = serde_json::json!({
+            // 终态失败归一:传输错误直取;流正常结束但带失败帧/零内容
+            // → 分类判定(此前 Failure 静默忽略、空流落空 assistant/message)
+            let failure = match consumed {
+                Ok(()) => Self::post_stream_failure(&acc),
+                Err(LoopError::Transport(f)) => Some(f),
+                // 取消/日志错误与重试无关,直通退场
+                Err(e) => return Err(e),
+            };
+            let Some(failure) = failure else {
+                // E5 审计:调用完成记录(时长 + 用量;与出网前意图记录成对)
+                let mut done_detail = serde_json::json!({
                     "model": self.header.model,
-                    "messages": messages.as_array().map(|a| a.len()).unwrap_or(0),
-                    // 请求 Options 面板(轨迹详情)数据源:推理等级
-                    "reasoningEffort": self.header.reasoning_effort,
-                    // 上下文构成面板数据源(UI ContextMeter 分段条):
-                    // system/tools 字符长度,重放可复算,不随实现丢失
-                    "systemChars": self.header.system.chars().count(),
-                    "toolsChars": serde_json::to_string(&self.header.tools)
-                        .map(|s| s.chars().count())
-                        .unwrap_or(0),
+                    "durationMs": llm_duration_ms,
                 });
-                if envelope_changed {
-                    audit_detail["systemPrompt"] = serde_json::json!(self.header.system);
-                    audit_detail["tools"] = serde_json::json!(self.header.tools);
-                    self.logged_header = Some(self.header.clone());
+                if let Some(u) = &acc.usage {
+                    done_detail["usage"] = u.clone();
                 }
-                Self::commit(
-                    &self.log,
-                    audit_call_event(
-                        clock(),
-                        BOUNDARY_LLM,
-                        "request",
-                        audit_detail,
-                        vec![turn_anchor],
-                    ),
-                    sink,
-                )?;
-
-                // 出网:宿主闸门在此做内容级校验(E1)。
-                // 流式路径:transport 逐事件回调,每个 chunk 立即落档 + sink → 前端逐 token
-                let llm_t0 = clock();
-                let consumed = Self::consume_stream(
-                    transport,
-                    &self.header,
-                    &messages,
-                    &self.log,
-                    clock,
-                    sink,
-                    &mut acc,
-                    &self.cancel,
-                )
-                .await;
-                let llm_duration_ms = clock() - llm_t0;
-                // Cancelled 直通必须先于下方取消安全点:consume_stream 的
-                // 取消臂已温和收尾(turn/end 已落档),安全点若对同一次取消
-                // 再收一次 = 日志相邻两条 turn/end(同毫秒同数据),桌面
-                // 「已中断」行重复显示
-                if matches!(consumed, Err(LoopError::Cancelled)) {
-                    return Err(LoopError::Cancelled);
-                }
-                // 安全点:出网返回后(取消在等待期间触发、流恰好正常结束
-                // 的窗口;内层未收尾时由这里收)
-                if self.cancel.is_cancelled() {
-                    return Self::stop_cancelled(&self.log, clock, sink);
-                }
-
-                // 终态失败归一:传输错误直取;流正常结束但带失败帧/零内容
-                // → 分类判定(此前 Failure 静默忽略、空流落空 assistant/message)
-                let failure = match consumed {
-                    Ok(()) => Self::post_stream_failure(&acc),
-                    Err(LoopError::Transport(f)) => Some(f),
-                    // 取消/日志错误与重试无关,直通退场
-                    Err(e) => return Err(e),
-                };
-                let Some(failure) = failure else {
-                    // E5 审计:调用完成记录(时长 + 用量;与出网前意图记录成对)
-                    let mut done_detail = serde_json::json!({
-                        "model": self.header.model,
-                        "durationMs": llm_duration_ms,
-                    });
-                    if let Some(u) = &acc.usage {
-                        done_detail["usage"] = u.clone();
-                    }
-                    Self::commit(
-                        &self.log,
-                        audit_call_event(
-                            clock(),
-                            BOUNDARY_LLM,
-                            "request-done",
-                            done_detail,
-                            vec![turn_anchor],
-                        ),
-                        sink,
-                    )?;
-                    break;
-                };
-
-                // 失败态 request-done:失败尝试留痕(错误码;无用量)
                 Self::commit(
                     &self.log,
                     audit_call_event(
                         clock(),
                         BOUNDARY_LLM,
                         "request-done",
-                        serde_json::json!({
-                            "model": self.header.model,
-                            "durationMs": llm_duration_ms,
-                            "error": failure.code(),
-                        }),
-                        vec![turn_anchor],
+                        done_detail,
+                        vec![turn.turn_anchor],
                     ),
                     sink,
                 )?;
-                // 上下文超长:先强制压缩(无压力门槛;失败的自动路径降级
-                // 跳过)再重试同一请求一次。
-                // 压不出内容 → 落到下面的常规决策(该分类不盲重试 → 放行
-                // 原错误)。记录顺序:compaction 审计+summary 先落,再落
-                // 重试行(llm/retry + retry-started,delayMs=0 即时)。
-                if failure.is_context_overflow() && !overflow_retried {
-                    overflow_retried = true;
-                    let outcome = Self::fold_once(
-                        &self.log,
-                        FoldTrigger::Overflow,
-                        Some(0), // 阈值 0 = 必然越过门槛
-                        self.fold_retain_tokens,
-                        transport,
-                        &self.header,
-                        Some(turn_anchor),
+                break;
+            };
+
+            // 失败态 request-done:失败尝试留痕(错误码;无用量)
+            Self::commit(
+                &self.log,
+                audit_call_event(
+                    clock(),
+                    BOUNDARY_LLM,
+                    "request-done",
+                    serde_json::json!({
+                        "model": self.header.model,
+                        "durationMs": llm_duration_ms,
+                        "error": failure.code(),
+                    }),
+                    vec![turn.turn_anchor],
+                ),
+                sink,
+            )?;
+            // 上下文超长:先强制压缩(无压力门槛;失败的自动路径降级
+            // 跳过)再重试同一请求一次。
+            // 压不出内容 → 落到下面的常规决策(该分类不盲重试 → 放行
+            // 原错误)。记录顺序:compaction 审计+summary 先落,再落
+            // 重试行(llm/retry + retry-started,delayMs=0 即时)。
+            if failure.is_context_overflow() && !overflow_retried {
+                overflow_retried = true;
+                let outcome = Self::fold_once(
+                    &self.log,
+                    FoldArgs {
+                        trigger: FoldTrigger::Overflow,
+                        threshold: Some(0), // 阈值 0 = 必然越过门槛
+                        retain: self.fold_retain_tokens,
+                        transport: &mut *transport,
+                        header: &self.header,
+                        anchor: Some(turn.turn_anchor),
                         clock,
-                        sink,
-                        self.value_judge.as_deref(),
-                    )
-                    .await?;
-                    if let FoldOutcome::Folded { .. } = outcome {
-                        if acc.has_streamed_content() {
-                            Self::commit(
-                                &self.log,
-                                EventEnvelope::new_ignorable(
-                                    "assistant/stream-reset",
-                                    clock(),
-                                    serde_json::json!({}),
-                                ),
-                                sink,
-                            )?;
-                        }
-                        acc = StreamAcc::default();
-                        messages = self.visible_messages()?;
+                        sink: &mut *sink,
+                        judge: self.value_judge.as_deref(),
+                    },
+                )
+                .await?;
+                if let FoldOutcome::Folded { .. } = outcome {
+                    if acc.has_streamed_content() {
                         Self::commit(
                             &self.log,
-                            EventEnvelope::new(
-                                "llm/retry",
+                            EventEnvelope::new_ignorable(
+                                "assistant/stream-reset",
                                 clock(),
-                                serde_json::json!({
-                                    "retry": 1,
-                                    "maxRetries": 1,
-                                    "delayMs": 0,
-                                    "code": failure.code(),
-                                    "message": failure.to_string(),
-                                    "reason": "context-overflow",
-                                }),
+                                serde_json::json!({}),
                             ),
                             sink,
                         )?;
-                        Self::commit(
-                            &self.log,
-                            EventEnvelope::new(
-                                "llm/retry-started",
-                                clock(),
-                                serde_json::json!({ "retry": 1 }),
-                            ),
-                            sink,
-                        )?;
-                        continue;
                     }
-                }
-                // 重试决策:第 attempt 次失败 → 第 attempt 次重试;
-                // None = 不可重试分类或已耗尽 → 放行错误
-                let retry_no = attempt;
-                let random = (self.random_source)();
-                let Some(delay) = self.retry_policy.decide(&failure, retry_no, random) else {
-                    return Err(LoopError::Transport(failure));
-                };
-                // 残段丢弃标记:失败尝试已落档内容帧时通知投影/重放清空,
-                // 随后累积态整体重置(成功尝试的文本不得叠加残段)
-                if acc.has_streamed_content() {
+                    acc = StreamAcc::default();
+                    *messages = self.visible_messages()?;
                     Self::commit(
                         &self.log,
-                        EventEnvelope::new_ignorable(
-                            "assistant/stream-reset",
+                        EventEnvelope::new(
+                            "llm/retry",
                             clock(),
-                            serde_json::json!({}),
+                            serde_json::json!({
+                                "retry": 1,
+                                "maxRetries": 1,
+                                "delayMs": 0,
+                                "code": failure.code(),
+                                "message": failure.to_string(),
+                                "reason": "context-overflow",
+                            }),
                         ),
                         sink,
                     )?;
+                    Self::commit(
+                        &self.log,
+                        EventEnvelope::new(
+                            "llm/retry-started",
+                            clock(),
+                            serde_json::json!({ "retry": 1 }),
+                        ),
+                        sink,
+                    )?;
+                    continue;
                 }
-                acc = StreamAcc::default();
-                let delay_ms = delay.as_millis() as u64;
+            }
+            // 重试决策:第 attempt 次失败 → 第 attempt 次重试;
+            // None = 不可重试分类或已耗尽 → 放行错误
+            let retry_no = attempt;
+            let random = (self.random_source)();
+            let Some(delay) = self.retry_policy.decide(&failure, retry_no, random) else {
+                return Err(LoopError::Transport(failure));
+            };
+            // 残段丢弃标记:失败尝试已落档内容帧时通知投影/重放清空,
+            // 随后累积态整体重置(成功尝试的文本不得叠加残段)
+            if acc.has_streamed_content() {
                 Self::commit(
                     &self.log,
-                    EventEnvelope::new(
-                        "llm/retry",
+                    EventEnvelope::new_ignorable(
+                        "assistant/stream-reset",
                         clock(),
-                        serde_json::json!({
-                            "retry": retry_no,
-                            "maxRetries": self.retry_policy.max_retries,
-                            "delayMs": delay_ms,
-                            "code": failure.code(),
-                            "message": failure.to_string(),
-                        }),
-                    ),
-                    sink,
-                )?;
-                // 可取消退避:等待中点「停止」= 立即中止重试转 aborted
-                let cancel = self.cancel.clone();
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = cancel.cancelled() => {
-                        return Self::stop_cancelled(&self.log, clock, sink);
-                    }
-                }
-                Self::commit(
-                    &self.log,
-                    EventEnvelope::new(
-                        "llm/retry-started",
-                        clock(),
-                        serde_json::json!({ "retry": retry_no }),
+                        serde_json::json!({}),
                     ),
                     sink,
                 )?;
             }
-
-            let message_content = acc
-                .final_message
-                .as_ref()
-                .map(|m| m["content"].as_str().unwrap_or_default().to_string())
-                .unwrap_or_else(|| acc.assistant_text.clone());
-            let tool_calls: Vec<Value> = acc
-                .final_message
-                .as_ref()
-                .and_then(|m| m["tool_calls"].as_array().cloned())
-                .unwrap_or_default();
-
-            // assistant/message:内容 + tool_calls(派生面透传,记录 ⟺ 可见)
-            // assistant/message 落档携带持久消息 id(v7;消息反馈定位 key;
-            // 不兼容旧日志,开发期只做最优实现)
-            let mut message_data = serde_json::json!({
-                "content": message_content,
-                "id": uuid::Uuid::now_v7().to_string(),
-            });
-            if !tool_calls.is_empty() {
-                message_data["tool_calls"] = serde_json::json!(tool_calls);
-            }
-            let assistant_seq = Self::commit(
+            acc = StreamAcc::default();
+            let delay_ms = delay.as_millis() as u64;
+            Self::commit(
                 &self.log,
-                EventEnvelope::new("assistant/message", clock(), message_data),
+                EventEnvelope::new(
+                    "llm/retry",
+                    clock(),
+                    serde_json::json!({
+                        "retry": retry_no,
+                        "maxRetries": self.retry_policy.max_retries,
+                        "delayMs": delay_ms,
+                        "code": failure.code(),
+                        "message": failure.to_string(),
+                    }),
+                ),
                 sink,
             )?;
-
-            if tool_calls.is_empty() {
-                // 流式期间到达的 steer:turn 延续(nextStep 非空则
-                // turn 不断,认领后模型再跑一轮);空认领才收尾
-                if !self.claim_steered(clock, sink)?.is_empty() {
-                    continue;
-                }
-                // Stop 钩子:turn 收尾前;
-                // continue ⇒ reason 压入引擎 steer 通道并续跑下一步
-                // (下一轮 claim_steered 认领;不做 loop guard——
-                // stop_hook_active 恒 false,钩子自限)。
-                if let Some(hooks) = &self.hook_port
-                    && let crate::hooks::StopVerdict::Continue { reason } =
-                        hooks.on_stop(hook_turn_no).await
-                    && let Some(buf) = &self.steer_buf
-                {
-                    buf.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push_back(SteerInput {
-                            id: uuid::Uuid::now_v7().to_string(),
-                            text: reason,
-                            images: Vec::new(),
-                            files: Vec::new(),
-                            source: Some(serde_json::json!({
-                                "kind": "plugin",
-                                "plugin": "hooks",
-                                "form": "stop-hook",
-                            })),
-                        });
-                    continue;
-                }
-                final_assistant = message_content;
-                break; // 模型不再调用工具:turn 收尾(正常终止,无步数上限)
-            }
-            // 有工具调用则继续下一 step(循环无上限,取消令牌是失控兜底)
-
-            // 工具执行在本 step 内:tool/call → 执行 → tool/result
-            for call in &tool_calls {
-                let mut request = crate::tools::ToolCallRequest {
-                    name: call["name"].as_str().unwrap_or_default().to_string(),
-                    arguments: call["arguments"].clone(),
-                    id: String::new(),
-                };
-                // call 侧渲染意图(运行中意图,如 file_edit 的 old/new
-                // diff);视图随事件持久化,回放与新会话恒等
-                let mut call_data = serde_json::json!({
-                    "name": request.name,
-                    "arguments": request.arguments,
-                });
-                if let Some(view) = tools.present_call(&request)
-                    && let Ok(v) = serde_json::to_value(&view)
-                {
-                    call_data["view"] = v;
-                }
-                let call_seq = Self::commit(
-                    &self.log,
-                    EventEnvelope::new("tool/call", clock(), call_data),
-                    sink,
-                )?;
-                // 行键回填:tool/call 日志 seq 即调用身份(ask 迟到应答、
-                // 桌面工具行以此关联)
-                request.id = call_seq.to_string();
-                // 安全点:工具执行前(取消则本 turn 温和收尾)
-                if self.cancel.is_cancelled() {
-                    return Self::stop_cancelled(&self.log, clock, sink);
-                }
-                // PreToolUse 钩子:tool/call 落档后、
-                // 执行前;deny ⇒ 工具不执行,isError 结果回灌(hook 对已由
-                // 实现方落档,先于本结果)。
-                let hook_output_override: Option<crate::tools::ToolOutput> =
-                    if let Some(hooks) = &self.hook_port {
-                        match hooks.pre_tool(&request, hook_turn_no).await {
-                            crate::hooks::PreToolVerdict::Proceed => None,
-                            crate::hooks::PreToolVerdict::Deny { reason } => {
-                                Some(crate::tools::ToolOutput {
-                                    output: format!("Error: {reason}"),
-                                    success: false,
-                                    ..Default::default()
-                                })
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                // deny 短路整个工具管线——被拒调用不再触发
-                // PostToolUse 监听。
-                let hook_pre_denied = hook_output_override.is_some();
-                let tool_t0 = clock();
-                let mut output = match hook_output_override {
-                    Some(denied) => denied,
-                    None => tools.execute(&request).await,
-                };
-                let tool_duration_ms = clock() - tool_t0;
-                // PostToolUse 钩子:结果产出后、
-                // tool/result 落档前;block ⇒ 结果改写(feedback,isError);
-                // inject ⇒ 结果照落,其后追加染色上下文行(mislabel
-                // guard:kind=plugin)。
-                let mut hook_inject: Option<Value> = None;
-                if let Some(hooks) = &self.hook_port
-                    && !hook_pre_denied
-                {
-                    match hooks.post_tool(&request, &output, hook_turn_no).await {
-                        crate::hooks::PostToolVerdict::Pass => {}
-                        crate::hooks::PostToolVerdict::Block { feedback } => {
-                            output = crate::tools::ToolOutput {
-                                output: feedback,
-                                success: false,
-                                ..Default::default()
-                            };
-                        }
-                        crate::hooks::PostToolVerdict::Inject { text } => {
-                            hook_inject = Some(serde_json::json!({
-                                "id": uuid::Uuid::now_v7().to_string(),
-                                "content": text,
-                                "source": {
-                                    "kind": "plugin",
-                                    "plugin": "hooks",
-                                    "form": "post-tool-context",
-                                },
-                            }));
-                        }
-                    }
-                }
-                // E5 审计:工具执行前记录,归因指向携带 tool_calls 的 assistant/message
-                Self::commit(
-                    &self.log,
-                    audit_call_event(
-                        clock(),
-                        BOUNDARY_TOOL,
-                        &request.name,
-                        serde_json::json!({ "call": call_seq }),
-                        vec![assistant_seq],
-                    ),
-                    sink,
-                )?;
-                // 指令触碰记账:文件读/写的路径入队,下一步组合指令时下探
-                // 后代目录(收集在 tools/result、统一投影在 step/end,时序等价)
-                if matches!(
-                    request.name.as_str(),
-                    "file_read" | "file_edit" | "read" | "write" | "edit"
-                ) && let Some(path) = request
-                    .arguments
-                    .get("path")
-                    .or_else(|| request.arguments.get("file_path"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    self.pending_touches.push(path.to_string());
-                }
-                let mut result_data = serde_json::json!({
-                    "call": call_seq,
-                    // provider 的调用标识(wire 方言 tool_call_id 适配用)
-                    "id": call["id"].as_str().unwrap_or_default(),
-                    "output": output.output,
-                    "success": output.success,
-                });
-                // result 侧渲染意图(终端退出详情/读窗口/搜索分组/diff
-                // 事实);在场才写,非视图工具零噪音
-                if let Some(view) = &output.view
-                    && let Ok(v) = serde_json::to_value(view)
-                {
-                    result_data["view"] = v;
-                }
-                // 结果图片(MCP 图片桥);非空才写(零噪音惯例)
-                if !output.images.is_empty()
-                    && let Ok(imgs) = serde_json::to_value(&output.images)
-                {
-                    result_data["images"] = imgs;
-                }
-                Self::commit(
-                    &self.log,
-                    EventEnvelope::new("tool/result", clock(), result_data),
-                    sink,
-                )?;
-                // E5 审计:工具完成记录(时长;状态栏数据源)
-                Self::commit(
-                    &self.log,
-                    audit_call_event(
-                        clock(),
-                        BOUNDARY_TOOL,
-                        &request.name,
-                        serde_json::json!({
-                            "call": call_seq,
-                            "durationMs": tool_duration_ms,
-                        }),
-                        vec![assistant_seq],
-                    ),
-                    sink,
-                )?;
-                // PostToolUse 上下文注入(context-only 委托折叠):
-                // 染色 user/message 落在 tool/result 之后、
-                // 模型下一请求前(derive 可见面按 seq 序)
-                if let Some(mut payload) = hook_inject.take() {
-                    if payload.get("id").and_then(|v| v.as_str()).is_none() {
-                        payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-                    }
-                    Self::commit(
-                        &self.log,
-                        EventEnvelope::new("user/message", clock(), payload),
-                        sink,
-                    )?;
-                }
-                // 工具的持久状态事件(todo/write 等):仍经唯一写入口追加
-                for (state_type, state_data) in tools.take_state_events() {
-                    Self::commit(
-                        &self.log,
-                        EventEnvelope::new(&state_type, clock(), state_data),
-                        sink,
-                    )?;
+            // 可取消退避:等待中点「停止」= 立即中止重试转 aborted
+            let cancel = self.cancel.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel.cancelled() => {
+                    return Ok(Proceed::Cancelled(Self::stop_cancelled(
+                        &self.log, clock, sink,
+                    )?));
                 }
             }
             Self::commit(
                 &self.log,
-                EventEnvelope::new("step/end", clock(), serde_json::json!({})),
+                EventEnvelope::new(
+                    "llm/retry-started",
+                    clock(),
+                    serde_json::json!({ "retry": retry_no }),
+                ),
                 sink,
             )?;
         }
+
+        Ok(Proceed::Next(acc))
+    }
+
+    /// 无工具调用的 step 之后 turn 是否延续:流式期间到达的 steer 非空
+    /// 则延续(认领后模型再跑一轮);否则问 Stop 钩子——continue ⇒
+    /// reason 压入引擎 steer 通道并续跑下一步(下一轮 claim_steered 认领;
+    /// 不做 loop guard——stop_hook_active 恒 false,钩子自限)
+    async fn turn_continues(
+        &self,
+        turn: &TurnState<'_>,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+    ) -> Result<bool, LoopError> {
+        if !self.claim_steered(clock, sink)?.is_empty() {
+            return Ok(true);
+        }
+        if let Some(hooks) = &self.hook_port
+            && let crate::hooks::StopVerdict::Continue { reason } =
+                hooks.on_stop(turn.hook_turn_no).await
+            && let Some(buf) = &self.steer_buf
+        {
+            buf.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_back(SteerInput {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    text: reason,
+                    images: Vec::new(),
+                    files: Vec::new(),
+                    source: Some(serde_json::json!({
+                        "kind": "plugin",
+                        "plugin": "hooks",
+                        "form": "stop-hook",
+                    })),
+                });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 工具执行(在本 step 内:tool/call → 执行 → tool/result → 钩子
+    /// 注入 → 工具状态事件)。审计归因指向携带 tool_calls 的
+    /// assistant/message;工具的持久状态事件(todo/write 等)仍经
+    /// [`Self::commit`] 追加
+    async fn run_tool_calls<TOOLS>(
+        &mut self,
+        turn: &TurnState<'_>,
+        tools: &mut TOOLS,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+        assistant_seq: u64,
+        tool_calls: &[Value],
+    ) -> Result<Proceed<()>, LoopError>
+    where
+        TOOLS: crate::tools::ToolPort,
+    {
+        // 工具执行在本 step 内:tool/call → 执行 → tool/result
+        for call in tool_calls {
+            let mut request = crate::tools::ToolCallRequest {
+                name: call["name"].as_str().unwrap_or_default().to_string(),
+                arguments: call["arguments"].clone(),
+                id: String::new(),
+            };
+            // call 侧渲染意图(运行中意图,如 file_edit 的 old/new
+            // diff);视图随事件持久化,回放与新会话恒等
+            let mut call_data = serde_json::json!({
+                "name": request.name,
+                "arguments": request.arguments,
+            });
+            if let Some(view) = tools.present_call(&request)
+                && let Ok(v) = serde_json::to_value(&view)
+            {
+                call_data["view"] = v;
+            }
+            let call_seq = Self::commit(
+                &self.log,
+                EventEnvelope::new("tool/call", clock(), call_data),
+                sink,
+            )?;
+            // 行键回填:tool/call 日志 seq 即调用身份(ask 迟到应答、
+            // 桌面工具行以此关联)
+            request.id = call_seq.to_string();
+            // 安全点:工具执行前(取消则本 turn 温和收尾)
+            if self.cancel.is_cancelled() {
+                return Ok(Proceed::Cancelled(Self::stop_cancelled(
+                    &self.log, clock, sink,
+                )?));
+            }
+            // PreToolUse 钩子:tool/call 落档后、
+            // 执行前;deny ⇒ 工具不执行,isError 结果回灌(hook 对已由
+            // 实现方落档,先于本结果)。
+            let hook_output_override: Option<crate::tools::ToolOutput> =
+                if let Some(hooks) = &self.hook_port {
+                    match hooks.pre_tool(&request, turn.hook_turn_no).await {
+                        crate::hooks::PreToolVerdict::Proceed => None,
+                        crate::hooks::PreToolVerdict::Deny { reason } => {
+                            Some(crate::tools::ToolOutput {
+                                output: format!("Error: {reason}"),
+                                success: false,
+                                ..Default::default()
+                            })
+                        }
+                    }
+                } else {
+                    None
+                };
+            // deny 短路整个工具管线——被拒调用不再触发
+            // PostToolUse 监听。
+            let hook_pre_denied = hook_output_override.is_some();
+            let tool_t0 = clock();
+            let mut output = match hook_output_override {
+                Some(denied) => denied,
+                None => tools.execute(&request).await,
+            };
+            let tool_duration_ms = clock() - tool_t0;
+            // PostToolUse 钩子:结果产出后、
+            // tool/result 落档前;block ⇒ 结果改写(feedback,isError);
+            // inject ⇒ 结果照落,其后追加染色上下文行(mislabel
+            // guard:kind=plugin)。
+            let mut hook_inject: Option<Value> = None;
+            if let Some(hooks) = &self.hook_port
+                && !hook_pre_denied
+            {
+                match hooks.post_tool(&request, &output, turn.hook_turn_no).await {
+                    crate::hooks::PostToolVerdict::Pass => {}
+                    crate::hooks::PostToolVerdict::Block { feedback } => {
+                        output = crate::tools::ToolOutput {
+                            output: feedback,
+                            success: false,
+                            ..Default::default()
+                        };
+                    }
+                    crate::hooks::PostToolVerdict::Inject { text } => {
+                        hook_inject = Some(serde_json::json!({
+                            "id": uuid::Uuid::now_v7().to_string(),
+                            "content": text,
+                            "source": {
+                                "kind": "plugin",
+                                "plugin": "hooks",
+                                "form": "post-tool-context",
+                            },
+                        }));
+                    }
+                }
+            }
+            // E5 审计:工具执行前记录,归因指向携带 tool_calls 的 assistant/message
+            Self::commit(
+                &self.log,
+                audit_call_event(
+                    clock(),
+                    BOUNDARY_TOOL,
+                    &request.name,
+                    serde_json::json!({ "call": call_seq }),
+                    vec![assistant_seq],
+                ),
+                sink,
+            )?;
+            // 指令触碰记账:文件读/写的路径入队,下一步组合指令时下探
+            // 后代目录(收集在 tools/result、统一投影在 step/end,时序等价)
+            if matches!(
+                request.name.as_str(),
+                "file_read" | "file_edit" | "read" | "write" | "edit"
+            ) && let Some(path) = request
+                .arguments
+                .get("path")
+                .or_else(|| request.arguments.get("file_path"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.pending_touches.push(path.to_string());
+            }
+            let mut result_data = serde_json::json!({
+                "call": call_seq,
+                // provider 的调用标识(wire 方言 tool_call_id 适配用)
+                "id": call["id"].as_str().unwrap_or_default(),
+                "output": output.output,
+                "success": output.success,
+            });
+            // result 侧渲染意图(终端退出详情/读窗口/搜索分组/diff
+            // 事实);在场才写,非视图工具零噪音
+            if let Some(view) = &output.view
+                && let Ok(v) = serde_json::to_value(view)
+            {
+                result_data["view"] = v;
+            }
+            // 结果图片(MCP 图片桥);非空才写(零噪音惯例)
+            if !output.images.is_empty()
+                && let Ok(imgs) = serde_json::to_value(&output.images)
+            {
+                result_data["images"] = imgs;
+            }
+            Self::commit(
+                &self.log,
+                EventEnvelope::new("tool/result", clock(), result_data),
+                sink,
+            )?;
+            // E5 审计:工具完成记录(时长;状态栏数据源)
+            Self::commit(
+                &self.log,
+                audit_call_event(
+                    clock(),
+                    BOUNDARY_TOOL,
+                    &request.name,
+                    serde_json::json!({
+                        "call": call_seq,
+                        "durationMs": tool_duration_ms,
+                    }),
+                    vec![assistant_seq],
+                ),
+                sink,
+            )?;
+            // PostToolUse 上下文注入(context-only 委托折叠):
+            // 染色 user/message 落在 tool/result 之后、
+            // 模型下一请求前(derive 可见面按 seq 序)
+            if let Some(payload) = hook_inject.take() {
+                Self::commit_injected(&self.log, payload, clock, sink)?;
+            }
+            // 工具的持久状态事件(todo/write 等):仍经唯一写入口追加
+            for (state_type, state_data) in tools.take_state_events() {
+                Self::commit(
+                    &self.log,
+                    EventEnvelope::new(&state_type, clock(), state_data),
+                    sink,
+                )?;
+            }
+        }
+        Ok(Proceed::Next(()))
+    }
+
+    /// 收尾:循环后的 step/end → 工作区变更载荷 → turn/end → 运行态复位
+    async fn close_turn(
+        &mut self,
+        clock: &(dyn Fn() -> i64 + Send + Sync),
+        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
+        seq_start: u64,
+        final_assistant: String,
+    ) -> Result<TurnOutcome, LoopError> {
         Self::commit(
             &self.log,
             EventEnvelope::new("step/end", clock(), serde_json::json!({})),
@@ -1730,45 +1920,6 @@ impl LoopEngine {
         Ok(derive_visible_messages(snap.iter()))
     }
 
-    /// 折叠判定与执行:上下文量测越过压力阈值时,把保留尾之前的前缀
-    /// 摘要为一条 `compaction/summary` 事件。量测优先真实 usage、选段
-    /// 切点 tool 配对平衡、保留尾预算——见 [`liuma_compaction`]。
-    #[allow(clippy::too_many_arguments)]
-    async fn maybe_fold<T>(
-        log: &Arc<Mutex<EventLog>>,
-        trigger: FoldTrigger,
-        threshold: u64,
-        retain: u64,
-        transport: &mut T,
-        header: &RequestHeader,
-        user_seq: u64,
-        clock: &(dyn Fn() -> i64 + Send + Sync),
-        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
-        judge: Option<&dyn crate::value_judge::ValueJudge>,
-    ) -> Result<(), LoopError>
-    where
-        T: LlmTransport + crate::summarizer::Summarizer,
-    {
-        match Self::fold_once(
-            log,
-            trigger,
-            Some(threshold),
-            retain,
-            transport,
-            header,
-            Some(user_seq),
-            clock,
-            sink,
-            judge,
-        )
-        .await
-        {
-            Ok(_) => Ok(()),
-            // 自动路径失败已降级 Skipped;此处仅剩日志/锁错误
-            Err(e) => Err(e),
-        }
-    }
-
     /// 手动压缩(/compact;非 turn 维护任务,由驱动
     /// 在 turn 间隙调用)。显式要求即压(无压力阈值门槛),其余与自动
     /// 折叠同路径(量测/选段/摘要/落档);失败上抛。`Skipped` = 无可压缩。
@@ -1783,41 +1934,46 @@ impl LoopEngine {
     {
         Self::fold_once(
             &self.log,
-            FoldTrigger::Manual,
-            None,
-            self.fold_retain_tokens,
-            transport,
-            &self.header,
-            None,
-            clock,
-            sink,
-            self.value_judge.as_deref(),
+            FoldArgs {
+                trigger: FoldTrigger::Manual,
+                threshold: None,
+                retain: self.fold_retain_tokens,
+                transport,
+                header: &self.header,
+                anchor: None,
+                clock,
+                sink,
+                judge: self.value_judge.as_deref(),
+            },
         )
         .await
     }
 
-    /// 折叠共用实现:`threshold` Some = 自动(低于即跳过;摘要失败降级
-    /// 跳过),None = 手动(无门槛;失败上抛)。`user_seq` = 自动折叠的
-    /// 归因锚(手动无 turn,审计不带 source)。`trigger` = 触发来源
-    /// (审计与台账的归因;与门槛分开传,溢出与自动因此不再同形)。
+    /// 折叠共用实现,自动(step 内压力判定)与溢出(出网失败后强制)都
+    /// 经此入口:`FoldArgs::threshold` Some = 自动(量测低于即跳过;摘要
+    /// 失败降级跳过),None = 手动(无门槛;失败上抛)。`FoldArgs::anchor`
+    /// = 归因锚(手动无 turn,审计不带 source);`trigger` = 触发来源
+    /// (审计与台账的归因;与门槛分开,溢出与自动因此不同形)。
     /// `judge` = 折叠价值裁定端口(None = 不咨询;fail-open 见
     /// [`crate::value_judge`])。
-    #[allow(clippy::too_many_arguments)]
     async fn fold_once<T>(
-        log: &Arc<Mutex<EventLog>>,
-        trigger: FoldTrigger,
-        threshold: Option<u64>,
-        retain: u64,
-        transport: &mut T,
-        header: &RequestHeader,
-        user_seq: Option<u64>,
-        clock: &(dyn Fn() -> i64 + Send + Sync),
-        sink: &mut (dyn FnMut(&EventEnvelope) + Send),
-        judge: Option<&dyn crate::value_judge::ValueJudge>,
+        log: &Mutex<EventLog>,
+        args: FoldArgs<'_, T>,
     ) -> Result<FoldOutcome, LoopError>
     where
         T: LlmTransport + crate::summarizer::Summarizer,
     {
+        let FoldArgs {
+            trigger,
+            threshold,
+            retain,
+            transport,
+            header,
+            anchor: user_seq,
+            clock,
+            sink,
+            judge,
+        } = args;
         let events: Vec<EventEnvelope> = {
             let l = log.lock().unwrap_or_else(|p| p.into_inner());
             l.iter().collect()
@@ -2230,11 +2386,7 @@ mod tests {
         for _ in 0..2 {
             engine
                 .run_turn(
-                    "hi",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("hi"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2288,11 +2440,7 @@ mod tests {
         let clock = || 1i64;
         let out = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -2341,11 +2489,7 @@ mod tests {
             let clock = || 1i64;
             first
                 .run_turn(
-                    "hi",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("hi"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2380,11 +2524,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "hi",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("hi"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2400,11 +2540,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "again",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("again"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2444,11 +2580,7 @@ mod tests {
         let clock = || 1i64;
         engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -2487,11 +2619,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "hi",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("hi"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2530,11 +2658,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "again",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("again"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2569,11 +2693,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "more",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("more"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2630,11 +2750,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "go",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("go"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2652,11 +2768,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "go",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("go"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2682,11 +2794,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "go",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("go"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2707,11 +2815,7 @@ mod tests {
             let mut tools = NoTools;
             engine
                 .run_turn(
-                    "go",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("go"),
                     &mut transport,
                     &mut tools,
                     &clock,
@@ -2735,11 +2839,7 @@ mod tests {
 
         let r = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -2762,11 +2862,7 @@ mod tests {
         let mut ok_transport = EmptyTransport;
         let r2 = engine
             .run_turn(
-                "again",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("again"),
                 &mut ok_transport,
                 &mut tools,
                 &clock,
@@ -2790,11 +2886,7 @@ mod tests {
 
         engine
             .run_turn(
-                "one",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("one"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -2804,11 +2896,7 @@ mod tests {
             .unwrap();
         engine
             .run_turn(
-                "two",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("two"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -2849,11 +2937,7 @@ mod tests {
         engine.set_header(h2);
         engine
             .run_turn(
-                "three",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("three"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -2875,6 +2959,16 @@ mod streaming_tests {
     use crate::transport::LlmEvent;
     use std::pin::Pin;
     use std::sync::Arc;
+
+    /// 回归锁:引擎可跨线程共享。分段的辅助方法持 `&self` 跨 await,
+    /// `run_turn` 的 future 要能 spawn 就要求 `LoopEngine: Sync`——
+    /// 任一回调端口退回只 `Send`(此前 StepHeaderRebuilder 如此),
+    /// 宿主 serve 循环里的 tokio::spawn 即编译失败
+    #[test]
+    fn engine_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<LoopEngine>();
+    }
 
     /// 脚本化 transport(整批,默认 stream_events 转发;顺序保持)。
     /// 外层 Vec = 多批(每次 stream 调用弹出一批;工具步的回合需要
@@ -3021,11 +3115,7 @@ mod streaming_tests {
             let mut sink = |ev: &EventEnvelope| seen.push(ev.r#type.clone());
             engine
                 .run_turn(
-                    "q",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("q"),
                     &mut transport,
                     &mut NoTools,
                     &clock,
@@ -3073,11 +3163,7 @@ mod streaming_tests {
             let mut sink = |_: &EventEnvelope| {};
             engine
                 .run_turn(
-                    "q",
-                    None,
-                    &[],
-                    &[],
-                    &[],
+                    TurnInputs::new("q"),
                     &mut transport,
                     &mut NoTools,
                     &clock,
@@ -3182,11 +3268,7 @@ mod streaming_tests {
         let clock = || 1i64;
         engine
             .run_turn(
-                "edit",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("edit"),
                 &mut transport,
                 &mut DiffTool,
                 &clock,
@@ -3196,11 +3278,7 @@ mod streaming_tests {
             .unwrap();
         engine
             .run_turn(
-                "plain",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("plain"),
                 &mut plain_transport,
                 &mut PlainTool,
                 &clock,
@@ -3246,11 +3324,7 @@ mod streaming_tests {
         let started = std::time::Instant::now();
         let r = engine
             .run_turn(
-                "q",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("q"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3301,11 +3375,7 @@ mod streaming_tests {
         let started = std::time::Instant::now();
         let r = engine
             .run_turn(
-                "q",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("q"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3508,11 +3578,7 @@ mod streaming_tests {
         let mut sink = |_: &EventEnvelope| {};
         engine
             .run_turn(
-                "go",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("go"),
                 &mut transport,
                 &mut NoTools,
                 &clock,
@@ -3606,11 +3672,7 @@ mod streaming_tests {
         let clock = || 1i64;
         let outcome = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3644,11 +3706,7 @@ mod streaming_tests {
         let clock = || 1i64;
         let r = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3696,11 +3754,7 @@ mod streaming_tests {
         let clock = || 1i64;
         let r = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3756,11 +3810,7 @@ mod streaming_tests {
         let clock = || 1i64;
         let r = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3793,11 +3843,7 @@ mod streaming_tests {
         let clock = || 1i64;
         let outcome = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3837,11 +3883,7 @@ mod streaming_tests {
         }
         let r = engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut transport,
                 &mut tools,
                 &clock,
@@ -3894,11 +3936,7 @@ mod streaming_tests {
         let mut sink = |_: &EventEnvelope| {};
         engine
             .run_turn(
-                "hi",
-                None,
-                &[],
-                &[],
-                &[],
+                TurnInputs::new("hi"),
                 &mut ScriptedTransport(Vec::new()),
                 &mut NoTools,
                 &clock,
