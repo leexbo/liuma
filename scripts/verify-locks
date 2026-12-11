@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""verify-locks:锁恢复式门禁(AGENTS.md §1 [Error])。
+
+规则:生产代码里的标准库互斥锁必须**恢复式**获取——中毒即取回原值
+继续,不得 panic、不得静默跳过、不得以错误退场。合规形态只有三种:
+
+- `m.lock().unwrap_or_else(|p| p.into_inner())`
+- `m.lock_recover()`(liuma-core `lock.rs` 的助手)
+- `m.lock().await`(tokio 互斥锁,无中毒语义)
+
+豁免面:测试代码(`tests/` 目录、`*_tests.rs`、`#[cfg(test)]` /
+`#[cfg(all(test, …))]` 标注的条目)——测试里 `unwrap` 是既有惯例
+(clippy.toml 同样放行);`build.rs` / `examples/` / `benches/`;
+`stdin()/stdout()/stderr()` 的 `lock()`(标准 IO 句柄,不是互斥锁)。
+确属例外(如 parking_lot 这类无中毒语义的锁)在 `.lock()` 所在行或
+其上一行写 `// verify-locks: allow: <理由>` 显式登记。
+
+只盯 `.lock()`:RwLock 的 `read()/write()` 不在本门范围。
+
+外加 `--self-test`:用夹具逐条验证正反例,保证门禁自身不假绿
+(AGENTS「假绿」禁令)。
+
+用法:
+    python3 scripts/verify-locks              # 门禁
+    python3 scripts/verify-locks --self-test  # 门禁自测
+"""
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+TEST_ATTR = re.compile(r"#\[cfg\(\s*(?:all\(\s*)?test\b")
+LOCK_CALL = re.compile(r"\.lock\(\)")
+STD_IO = re.compile(r"(?:stdin|stdout|stderr)(?:\(\))?\s*$")
+RECOVERABLE = re.compile(
+    r"\.lock\(\)\s*\.\s*unwrap_or_else\(\s*\|\s*\w+\s*\|\s*\w+\s*\.\s*into_inner\(\s*\)"
+)
+TOKIO = re.compile(r"\.lock\(\)\s*\.\s*await\b")
+ALLOW_MARK = "verify-locks: allow"
+
+
+def _raw_start(text: str, i: int) -> bool:
+    j = i + 1
+    while j < len(text) and text[j] == "#":
+        j += 1
+    return j < len(text) and text[j] == '"'
+
+
+def _read_string(text: str, i: int):
+    """读一个字符串字面量(i 指向 `r` 或开引号),返回终点后下标。"""
+    hashes = 0
+    if text[i] == "r":
+        j = i + 1
+        while j < len(text) and text[j] == "#":
+            hashes += 1
+            j += 1
+        i = j
+    i += 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if hashes == 0:
+                return i + 1
+            if text.startswith('"' + "#" * hashes, i):
+                return i + 1 + hashes
+        if hashes == 0 and ch == "\\":
+            i += 2
+            continue
+        i += 1
+    return i
+
+
+def _skip_char_or_lifetime(text: str, i: int) -> int:
+    """越过字符面量或生命周期标注。"""
+    j = i + 1
+    n = len(text)
+    if j < n and (text[j].isalpha() or text[j] == "_"):
+        k = j
+        while k < n and (text[k].isalnum() or text[k] == "_"):
+            k += 1
+        if k >= n or text[k] != "'":
+            return k
+    while j < n:
+        c = text[j]
+        if c == "'":
+            return j + 1
+        if c == "\\":
+            j += 2
+            continue
+        if c == "\n":  # 未闭合:当作生命周期,交还扫描
+            return j
+        j += 1
+    return j
+
+
+def check_source(text: str) -> list[tuple[int, str]]:
+    """扫一段 Rust 源码,返回生产代码区里的违规 `(行号, 片段)`。"""
+    violations: list[tuple[int, str]] = []
+    allow_lines: set[int] = set()
+    lines = text.split("\n")
+    for no, ln in enumerate(lines, 1):
+        if ALLOW_MARK in ln:
+            allow_lines.add(no)
+
+    i, n, line = 0, len(text), 1
+    depth = 0            # 花括号深度(只数 `{}`)
+    test_attr_depth = None   # #[cfg(test)] 出现时的深度;None = 不在测试条目内
+    test_block = False       # 测试条目的块是否已开过
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        # ── 注释 ──
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i < n and text[i:i + 2] != "*/":
+                if text[i] == "\n":
+                    line += 1
+                i += 1
+            i += 2
+            continue
+        # ── 字符串 ──
+        if ch == '"' or (ch == "r" and _raw_start(text, i)):
+            start = i
+            i = _read_string(text, i)
+            line += text.count("\n", start, i)
+            continue
+        # ── 字符面量 / 生命周期 ──
+        if ch == "'":
+            start = i
+            i = _skip_char_or_lifetime(text, i)
+            line += text.count("\n", start, i)
+            continue
+        # ── 属性:整条越过(括号配对,内部不当代码扫);#[cfg(test)] 标记
+        #    其后的条目为测试条目。非测试属性不动测试状态(同一 item 可叠
+        #    多条属性,`#[cfg(test)]` 可能在其中任意一条)──
+        if ch == "#" and text.startswith("#[", i):
+            is_test = TEST_ATTR.match(text, i) is not None
+            j, brackets = i, 0
+            while j < n:
+                c = text[j]
+                if c == "[":
+                    brackets += 1
+                elif c == "]":
+                    brackets -= 1
+                    j += 1
+                    if brackets == 0:
+                        break
+                    continue
+                elif c == '"' or (c == "r" and _raw_start(text, j)):
+                    j = _read_string(text, j)
+                    continue
+                elif c == "\n":
+                    line += 1
+                j += 1
+            if is_test:
+                test_attr_depth = depth
+                test_block = False
+            i = j
+            continue
+        if ch == "#":
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+            if test_attr_depth == depth - 1:
+                test_block = True
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if test_attr_depth is not None and depth <= test_attr_depth and test_block:
+                test_attr_depth = None
+            i += 1
+            continue
+        if ch in ";," and depth == test_attr_depth and not test_block:
+            # 单行条目(use / 字段 / 变体):语句结束即测试条目结束
+            test_attr_depth = None
+            i += 1
+            continue
+        # ── 代码态里的 `.lock()` ──
+        if ch == "." and LOCK_CALL.match(text, i):
+            m = LOCK_CALL.match(text, i)
+            end = m.end()
+            in_test = test_attr_depth is not None
+            if not in_test and not STD_IO.search(text, 0, i):
+                if TOKIO.match(text, i) or RECOVERABLE.match(text, i):
+                    pass
+                elif not any(a in allow_lines for a in (line - 1, line)):
+                    snippet = lines[line - 1].strip()
+                    violations.append((line, snippet))
+            i = end
+            continue
+        i += 1
+    return violations
+
+
+def is_test_only_path(rel: Path) -> bool:
+    parts = rel.parts
+    name = rel.name
+    return (
+        name.endswith("_tests.rs")
+        or name == "build.rs"
+        or any(p in ("tests", "examples", "benches") for p in parts[:-1])
+    )
+
+
+def check(repo: Path) -> list[str]:
+    problems: list[str] = []
+    for path in sorted((repo / "crates").rglob("*.rs")):
+        if "target" in path.relative_to(repo).parts:
+            continue
+        if is_test_only_path(path.relative_to(repo)):
+            continue
+        text = path.read_text(encoding="utf-8")
+        if ".lock()" not in text:
+            continue
+        for line, snippet in check_source(text):
+            where = path.relative_to(repo)
+            problems.append(f"{where}:{line}: {snippet}")
+    return problems
+
+
+def self_test() -> list[str]:
+    """夹具正反例:每条注明期望,返回失败项。"""
+    recover = 'let g = m.lock().unwrap_or_else(|p| p.into_inner());'
+    cases: list[tuple[str, str, int]] = [
+        # (标签, 源码, 期望违规数)
+        ("recover-inline", f"fn f() {{ {recover} }}", 0),
+        ("recover-helper", "fn f() { let g = m.lock_recover(); }", 0),
+        ("recover-multiline",
+         "fn f() {\n    let g = m\n        .lock()\n        .unwrap_or_else(|poison| poison.into_inner());\n}", 0),
+        ("tokio-single", "async fn f() { let g = m.lock().await; }", 0),
+        ("tokio-multiline",
+         "async fn f() {\n    let mut g = state.peer\n        .lock()\n        .await;\n    g.x = 1;\n}", 0),
+        ("rwlock-helper", "fn f() { let g = m.read_recover(); }", 0),
+        ("std-io", "fn f() { for line in stdin().lock().lines() {} }", 0),
+        ("std-io-value", "fn f(stdin: Stdin) { for line in stdin.lock().lines() {} }", 0),
+        ("cfg-all-test-unix",
+         "#[cfg(all(test, unix))]\nmod tests {\n    fn h() { let _ = m.lock().unwrap(); }\n}\n"
+         "fn prod(m: &M) { let _ = m.lock().unwrap(); }", 1),
+        ("stacked-attrs-test-first",
+         "#[cfg(test)]\n#[allow(unused)]\nfn h() { let _ = m.lock().unwrap(); }\n"
+         "fn prod(m: &M) { let _ = m.lock().unwrap(); }", 1),
+        ("doc-comment",
+         '/// 全仓禁止 `.lock().expect("锁中毒")`。\nfn f() {}', 0),
+        ("string-literal",
+         'fn f() { let s = "m.lock().unwrap()"; }', 0),
+        ("if-let-ok", "fn f() { if let Ok(l) = log.lock() { l.x(); } }", 1),
+        ("let-chain",
+         "fn f() {\n    if let Ok(mut r) = registry.lock()\n        && let Some(x) = r.first()\n    {}\n}", 1),
+        ("let-else", "fn f() { let Ok(l) = log.lock() else { return; }; }", 1),
+        ("unwrap", "fn f() { let l = log.lock().unwrap(); }", 1),
+        ("expect", 'fn f() { let l = log.lock().expect("poison"); }', 1),
+        ("ok", "fn f() { let l = log.lock().ok()?; }", 1),
+        ("map-err",
+         'fn f() -> Result<(), E> {\n    let l = log\n        .lock()\n        .map_err(|_| e())?;\n    Ok(())\n}', 1),
+        ("silent-skip-after-test-fn",
+         "#[cfg(test)]\nfn helper() { let _ = m.lock().unwrap(); }\n"
+         "fn prod() { let _ = m.lock().unwrap(); }", 1),
+        ("test-item-field",
+         "struct S {\n    #[cfg(test)]\n    probe: Vec<u8>,\n}\nfn f(m: &M) { let _ = m.lock().unwrap(); }", 1),
+        ("nested-test-mod-scope-ends",
+         "#[cfg(test)]\nmod tests {\n    fn h() { let _ = m.lock().unwrap(); }\n"
+         "    #[cfg(test)]\n    fn h2() { let _ = m.lock().unwrap(); }\n}\n"
+         "fn prod(m: &M) { let _ = m.lock().unwrap(); }", 1),
+        ("allow-marker",
+         "// verify-locks: allow: parking_lot 无中毒语义\nfn f() { let g = m.lock(); }", 0),
+        ("allow-marker-does-not-leak",
+         "// verify-locks: allow: parking_lot 无中毒语义\nfn a() { let g = m.lock(); }\n"
+         "fn b(m: &M) {\n    let g = m.lock();\n}", 1),
+    ]
+    failures: list[str] = []
+    for tag, src, want in cases:
+        got = len(check_source(src))
+        if got != want:
+            failures.append(f"{tag}: 期望 {want} 处违规,实际 {got} 处")
+    # cfg(all(test, unix)) 整文件测试模块 + tests/ 路径豁免
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src_dir = root / "crates" / "liuma-x" / "src"
+        src_dir.mkdir(parents=True)
+        (src_dir / "lib.rs").write_text(
+            "#[cfg(all(test, unix))]\nmod tests {\n    fn h() { let _ = m.lock().unwrap(); }\n}\n",
+            encoding="utf-8",
+        )
+        (src_dir / "layout_tests.rs").write_text(
+            "fn t() { let _ = m.lock().unwrap(); }", encoding="utf-8"
+        )
+        (src_dir / "tests").mkdir()
+        (src_dir / "tests" / "it.rs").write_text(
+            "fn t() { let _ = m.lock().unwrap(); }", encoding="utf-8"
+        )
+        found = check(root)
+        if found:
+            failures.append(f"test-only-paths: 应零违规,实际 {found}")
+        (src_dir / "bad.rs").write_text(
+            "fn prod(m: &M) { let _ = m.lock().unwrap(); }", encoding="utf-8"
+        )
+        found = check(root)
+        if len(found) != 1 or "bad.rs:1" not in found[0]:
+            failures.append(f"production-hit: 应命中 bad.rs:1,实际 {found}")
+    return failures
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        failures = self_test()
+        for f in failures:
+            print(f"self-test failed: {f}")
+        print(f"verify-locks --self-test: {'FAILED' if failures else 'OK'}")
+        return 1 if failures else 0
+    problems = check(REPO)
+    for p in problems:
+        print(f"non-recoverable lock: {p}")
+    print(f"verify-locks: {'FAILED' if problems else 'OK'}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

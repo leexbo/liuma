@@ -16,8 +16,8 @@ default:
 preflight:
     bash scripts/verify-preflight
 
-# verify 脚本全集:格式 / lint / 测试 / 契约 / e2e / 链接 / 桌面文案门禁
-verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n
+# verify 脚本全集:格式 / lint / 测试 / 契约 / e2e / 链接 / 桌面文案 / 锁恢复式门禁
+verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks
     @echo "verify: ALL GREEN"
 
 # 桌面客户端(GPUI 原生 UI):构建 liuma-desktop;运行用 just desktop-run
@@ -43,6 +43,13 @@ e2e:
 
 links:
     {{python}} scripts/verify-links
+
+# 锁恢复式门禁(AGENTS.md §1:取锁一律恢复式——生产代码不得 panic/静默
+# 跳过/以错误退场;测试代码、tokio 锁与标准 IO 句柄豁免)
+# + 门禁自测(夹具正反例,防假绿)
+locks:
+    {{python}} scripts/verify-locks
+    {{python}} scripts/verify-locks --self-test
 
 # 桌面文案门禁(唯一文案系统 = rust-i18n;五条规则:CJK 零容忍 / 英文 chrome
 # 零容忍 / locale 键齐备 / 键闭环 / 占位闭环)+ 门禁自测(夹具正反例,防假绿)
