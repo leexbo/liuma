@@ -888,6 +888,71 @@ fn mcp_form_validation_error_is_visible(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// MCP 表单三组可增删多行区(请求头 / 参数 / 环境变量)经同一个 `kv_rows`
+/// 渲染,增删钮的元素 id、行来源与落盘动作在调用点逐处传入——接错任一处
+/// (「添加参数」的钮落 add_mcp_env、移除钮配错表、本区去画旁表的行)编译
+/// 照过(回归锁)。三张表轮换各留一行:逐钮驱动「添加」「移除」各一击,
+/// 断言动的是自己那张表;点移除钮前另断言它在场——此刻旁表皆空,行只能
+/// 来自本区自己的表
+#[gpui_kit::test]
+fn mcp_row_editors_add_and_remove_their_own_list(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "mcprows");
+    click_sel(&mut wcx, "settings-row");
+    settle(&mut wcx);
+    click_sel(&mut wcx, "settings-nav-Mcp");
+    settle(&mut wcx);
+    click_sel(&mut wcx, "mcp-add");
+    settle(&mut wcx);
+    // (请求头, 参数, 环境变量)三张表各自行数
+    let lens = |app: &App| {
+        let d = store
+            .read(app)
+            .settings
+            .mcp_detail
+            .as_ref()
+            .expect("详情页已打开");
+        (d.form_headers.len(), d.form_args.len(), d.form_env.len())
+    };
+    let lens_now = |cx: &mut TestAppContext| cx.update(|app| lens(app));
+    assert_eq!(lens_now(cx), (0, 0, 0), "新表单三张表皆空");
+    // stdio 形态:参数
+    click_sel(&mut wcx, "mcp-arg-add");
+    settle(&mut wcx);
+    assert_eq!(lens_now(cx), (0, 1, 0), "添加参数只动参数表");
+    assert!(
+        wcx.debug_bounds("mcp-arg-rm-0").is_some(),
+        "参数行移除钮未绘制(行来源不是参数表)"
+    );
+    click_sel(&mut wcx, "mcp-arg-rm-0");
+    settle(&mut wcx);
+    assert_eq!(lens_now(cx), (0, 0, 0), "移除参数只动参数表");
+    // stdio 形态:环境变量
+    click_sel(&mut wcx, "mcp-env-add");
+    settle(&mut wcx);
+    assert_eq!(lens_now(cx), (0, 0, 1), "添加环境变量只动环境变量表");
+    assert!(
+        wcx.debug_bounds("mcp-env-rm-0").is_some(),
+        "环境变量行移除钮未绘制(行来源不是环境变量表)"
+    );
+    click_sel(&mut wcx, "mcp-env-rm-0");
+    settle(&mut wcx);
+    assert_eq!(lens_now(cx), (0, 0, 0), "移除环境变量只动环境变量表");
+    // HTTP 形态:请求头(字段集随形态显隐)
+    cx.update(|app| store.update(app, |st, cx| st.toggle_mcp_transport(cx)));
+    settle(&mut wcx);
+    click_sel(&mut wcx, "mcp-header-add");
+    settle(&mut wcx);
+    assert_eq!(lens_now(cx), (1, 0, 0), "添加请求头只动请求头表");
+    assert!(
+        wcx.debug_bounds("mcp-header-rm-0").is_some(),
+        "请求头行移除钮未绘制(行来源不是请求头表)"
+    );
+    click_sel(&mut wcx, "mcp-header-rm-0");
+    settle(&mut wcx);
+    assert_eq!(lens_now(cx), (0, 0, 0), "移除请求头只动请求头表");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// 编辑卡姿态流:首运行 setup 卡 / 取消后回退普通行 /
 /// 行内编辑再展开 / 添加卡 / 删除确认模态
 #[gpui_kit::test]
