@@ -126,16 +126,26 @@ impl JobsRegistry {
     }
     /// 挂状态变更回调(None = 摘除;缺省无回调零开销)
     pub fn set_on_change(&self, hook: Option<JobsChangeHook>) {
-        if let Ok(mut slot) = self.inner.on_change.lock() {
-            *slot = hook;
-        }
+        // 恢复式取锁:中毒也取回原值(此前 if let Ok 在中毒时静默丢弃
+        // 回调装配)
+        *self
+            .inner
+            .on_change
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = hook;
     }
 
     /// 通知状态变更(records guard 释放后调用,回调内可再锁)。
     /// 直接改 records 的宿主侧(测试/桥接)负责手动触发;
     /// 工具侧路径(start_job/stop/watcher)已内建
     pub fn changed(&self) {
-        let hook = self.inner.on_change.lock().ok().and_then(|s| s.clone());
+        // 恢复式取锁:中毒也取回原值(此前 .ok() 在中毒时静默不通知)
+        let hook = self
+            .inner
+            .on_change
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -201,9 +211,8 @@ impl JobsRegistry {
         killer: JobKiller,
         grace: std::time::Duration,
     ) -> Result<(u64, PathBuf), String> {
-        let mut r = self
-            .lock()
-            .map_err(|_| "jobs registry unavailable".to_string())?;
+        // 恢复式取锁:中毒也取回原值登记(此前 map_err 让新任务无法启动)
+        let mut r = self.lock().unwrap_or_else(|p| p.into_inner());
         let id = next_id_locked(&r, max_disk_job_id(jobs_dir));
         let log_path = jobs_dir.join(format!("{id}.log"));
         r.push(JobRecord {
@@ -225,20 +234,19 @@ impl JobsRegistry {
 
     /// 全记录轻量快照(宿主帧投影;锁内取值、锁外使用)
     pub fn snapshot(&self) -> Vec<JobSummary> {
-        self.lock()
-            .map(|r| {
-                r.iter()
-                    .map(|j| JobSummary {
-                        id: j.id,
-                        owner: j.owner.clone(),
-                        command: j.command.clone(),
-                        status: j.status.clone(),
-                        started_at: j.started_at,
-                        ended_at: j.ended_at,
-                    })
-                    .collect()
+        // 恢复式取锁:中毒也取回原值(此前中毒时快照为空——宿主帧会把
+        // 全部任务显示为消失)
+        let r = self.lock().unwrap_or_else(|p| p.into_inner());
+        r.iter()
+            .map(|j| JobSummary {
+                id: j.id,
+                owner: j.owner.clone(),
+                command: j.command.clone(),
+                status: j.status.clone(),
+                started_at: j.started_at,
+                ended_at: j.ended_at,
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// 取消 owner 名下全部运行中任务(owner 会话退出清理):锁内置位
@@ -247,9 +255,9 @@ impl JobsRegistry {
     /// 退出自然收尾。返回取消数
     pub async fn stop_owner(&self, owner: &str) -> usize {
         let pending: Vec<(JobKiller, std::time::Duration)> = {
-            let Ok(mut r) = self.lock() else {
-                return 0;
-            };
+            // 恢复式取锁:中毒也取回原值(此前 let-else 在中毒时直接
+            // 返回 0,owner 名下的任务一个都不停)
+            let mut r = self.lock().unwrap_or_else(|p| p.into_inner());
             let mut out = Vec::new();
             for job in r.iter_mut().filter(|j| j.owner == owner) {
                 if job.status == "running"
@@ -333,10 +341,8 @@ impl std::ops::Deref for JobsRegistry {
 /// 重启后的新任务复用旧 id——`File::create` 截断写,旧日志随之被静默
 /// 销毁;磁盘即事实源,用户手删旧日志则自然回落
 pub fn next_job_id(registry: &JobsRegistry, floor: u64) -> u64 {
-    registry
-        .lock()
-        .map(|r| next_id_locked(&r, floor))
-        .unwrap_or(floor + 1)
+    // 恢复式取锁:中毒也取回原值(此前中毒时只按磁盘 floor 续号)
+    next_id_locked(&registry.lock().unwrap_or_else(|p| p.into_inner()), floor)
 }
 
 /// 目录里现存日志的最大 id(`N.log` 命名;目录缺席/无文件/非数字名
@@ -514,9 +520,9 @@ impl ToolPort for JobTool {
             // 先行置位 stopped,再发信号:watcher 只改 running 状态,
             // 置位在前即不会被 watcher 的退出收尾覆盖为 failed
             let (killer, grace) = {
-                let Ok(mut registry) = self.registry.lock() else {
-                    return fail("jobs registry unavailable".into());
-                };
+                // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                // 「jobs registry unavailable」失败)
+                let mut registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(job) = registry.iter_mut().find(|j| j.id == id) else {
                     return fail(format!("job {id} not found"));
                 };
@@ -559,9 +565,9 @@ impl ToolPort for JobTool {
                 Blocked(Arc<tokio::sync::Notify>, JobWaitGuard),
             }
             let lane = {
-                let Ok(registry) = self.registry.lock() else {
-                    return fail("jobs registry unavailable".into());
-                };
+                // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                // 「jobs registry unavailable」失败)
+                let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                 match registry.iter().find(|j| j.id == id) {
                     None => return fail(format!("job {id} not found")),
                     Some(job) if self.denied(&job.owner) => {
@@ -614,9 +620,9 @@ impl ToolPort for JobTool {
                         // 通知照常)。返回运行中快照,不是错误——是否再等
                         // 由模型决定
                         let (_status, command, log_path) = {
-                            let Ok(registry) = self.registry.lock() else {
-                                return fail("jobs registry unavailable".into());
-                            };
+                            // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                            // 「jobs registry unavailable」失败)
+                            let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                             match registry.iter().find(|j| j.id == id) {
                                 Some(job) => (
                                     job.status.clone(),
@@ -640,9 +646,9 @@ impl ToolPort for JobTool {
             }
             // 终态快照 + 输出(watcher 收尾已 flush;锁内取字段锁外读)
             let (status, command, log_path, exit_code, signal) = {
-                let Ok(registry) = self.registry.lock() else {
-                    return fail("jobs registry unavailable".into());
-                };
+                // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                // 「jobs registry unavailable」失败)
+                let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                 match registry.iter().find(|j| j.id == id) {
                     Some(job) => (
                         job.status.clone(),
@@ -673,9 +679,9 @@ impl ToolPort for JobTool {
                 return fail("jobs read requires arguments.id (integer)".into());
             };
             let job = {
-                let Ok(registry) = self.registry.lock() else {
-                    return fail("jobs registry unavailable".into());
-                };
+                // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                // 「jobs registry unavailable」失败)
+                let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(job) = registry.iter().find(|j| j.id == id) else {
                     return fail(format!("job {id} not found"));
                 };
@@ -696,9 +702,9 @@ impl ToolPort for JobTool {
                 ..Default::default()
             };
         }
-        let Ok(registry) = self.registry.lock() else {
-            return fail("jobs registry unavailable".into());
-        };
+        // 恢复式取锁:中毒也取回原值(此前 let-else 以
+        // 「jobs registry unavailable」失败)
+        let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
         match action {
             "list" => {
                 let lines: Vec<String> = registry

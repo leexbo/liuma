@@ -922,17 +922,20 @@ fn finish_job(registry: &JobsRegistry, id: u64, status: Option<ExitStatus>) {
         "failed"
     };
     let suppressed = registry.wake_waiters(id);
-    if let Ok(mut r) = registry.lock()
-        && let Some(job) = r.iter_mut().find(|j| j.id == id)
+    // 恢复式取锁:中毒也取回原值(此前 let-chain 在中毒时把任务终态
+    // 静默丢弃——任务永远显示为运行中)
     {
-        if job.status == "running" {
-            job.status = status_label.into();
+        let mut r = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(job) = r.iter_mut().find(|j| j.id == id) {
+            if job.status == "running" {
+                job.status = status_label.into();
+            }
+            job.killer = None;
+            job.ended_at = Some(jobs::now_ms());
+            job.exit_code = status.as_ref().and_then(|s| s.code);
+            job.signal = status.as_ref().and_then(|s| s.signal);
+            job.notice_suppressed = suppressed;
         }
-        job.killer = None;
-        job.ended_at = Some(jobs::now_ms());
-        job.exit_code = status.as_ref().and_then(|s| s.code);
-        job.signal = status.as_ref().and_then(|s| s.signal);
-        job.notice_suppressed = suppressed;
     }
     registry.changed();
 }
@@ -953,15 +956,15 @@ async fn notify_job_settled(
     let Some((port, session)) = notify else {
         return;
     };
-    let (label, suppressed) = registry
-        .lock()
-        .ok()
-        .and_then(|r| {
-            r.iter()
-                .find(|j| j.id == id)
-                .map(|j| (j.status.clone(), j.notice_suppressed))
-        })
-        .unwrap_or_else(|| ("failed".into(), false));
+    // 恢复式取锁:中毒也取回原值(此前 .ok() 把中毒当成「任务不存在」,
+    // 结算通知一律按 failed 措辞)
+    let (label, suppressed) = {
+        let r = registry.lock().unwrap_or_else(|p| p.into_inner());
+        r.iter()
+            .find(|j| j.id == id)
+            .map(|j| (j.status.clone(), j.notice_suppressed))
+            .unwrap_or_else(|| ("failed".into(), false))
+    };
     if suppressed {
         return;
     }
@@ -1316,6 +1319,55 @@ fn signal_name(sig: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 把一把标准库互斥锁置为中毒(另起线程持锁 panic;中毒即静默)
+    fn poison<T: Send>(lock: &std::sync::Mutex<T>) {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let joined = std::thread::scope(|s| {
+            s.spawn(move || {
+                let _guard = lock.lock().unwrap();
+                panic!("poison the mutex on purpose");
+            })
+            .join()
+        });
+        std::panic::set_hook(prev_hook);
+        assert!(joined.is_err(), "毒化线程应以 panic 收场");
+        assert!(lock.lock().is_err(), "锁应已中毒");
+    }
+
+    /// 锁恢复式回归锁(AGENTS.md §1):任务注册表锁中毒后终态仍落档——
+    /// 此前 let-chain 在中毒时静默丢弃更新,任务永远显示为运行中。
+    #[test]
+    fn poisoned_jobs_registry_still_settles_job() {
+        let registry = JobsRegistry::new();
+        registry.lock().unwrap().push(JobRecord {
+            id: 7,
+            owner: String::new(),
+            command: "sleep 1".into(),
+            status: "running".into(),
+            log_path: PathBuf::new(),
+            killer: None,
+            grace: Duration::ZERO,
+            started_at: 0,
+            ended_at: None,
+            exit_code: None,
+            signal: None,
+            notice_suppressed: false,
+        });
+        poison(&*registry);
+        finish_job(
+            &registry,
+            7,
+            Some(ExitStatus {
+                code: Some(0),
+                signal: None,
+            }),
+        );
+        let r = registry.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(r[0].status, "done", "锁中毒不得丢任务终态");
+        assert_eq!(r[0].exit_code, Some(0));
+    }
 
     /// 拒绝标记快照(模式名与
     /// liuma-core `permission.rs` 字符串一致,模型据此识别沙箱拦截)

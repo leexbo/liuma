@@ -364,9 +364,9 @@ impl SettlementNotificationPort for ChildJobNotify {
         let registry = self.registry.clone();
         let self_id = self.self_id.clone();
         Box::pin(async move {
-            let Ok(r) = registry.lock() else {
-                return;
-            };
+            // 恢复式取锁:中毒也取回原值(此前 let-else 在中毒时把中途
+            // 输入静默丢弃)
+            let r = registry.lock().unwrap_or_else(|p| p.into_inner());
             let Some(rec) = r.iter().find(|s| s.session_id == self_id) else {
                 return;
             };
@@ -737,7 +737,10 @@ where
 /// 注册表状态更新(找不到 = 会话已终结,忽略)。终态记 ended_at;
 /// 回到运行/空闲态清空(驻留循环 running↔idle 反复)。变化后通知观察方。
 fn set_status(registry: &SubagentRegistry, session_id: &str, status: &str) {
-    let changed = if let Ok(mut r) = registry.lock() {
+    // 恢复式取锁:中毒也取回原值(此前中毒时状态更新被静默丢弃——
+    // 子代理的终态永远落不进注册表)
+    let changed = {
+        let mut r = registry.lock().unwrap_or_else(|p| p.into_inner());
         match r.iter_mut().find(|s| s.session_id == session_id) {
             Some(rec) => {
                 rec.status = status.into();
@@ -749,8 +752,6 @@ fn set_status(registry: &SubagentRegistry, session_id: &str, status: &str) {
             }
             None => false,
         }
-    } else {
-        false
     };
     if changed {
         registry.changed();
@@ -759,16 +760,20 @@ fn set_status(registry: &SubagentRegistry, session_id: &str, status: &str) {
 
 /// 记录已被 terminate_agent 置 terminated(驻留循环的收口判据)
 fn is_terminated(registry: &SubagentRegistry, session_id: &str) -> bool {
-    registry.lock().is_ok_and(|r| {
-        r.iter()
-            .any(|s| s.session_id == session_id && s.status == "terminated")
-    })
+    // 恢复式取锁:中毒也取回原值(此前 is_ok_and 在中毒时返回 false——
+    // 已终止的子代理被当成仍在运行)
+    let r = registry.lock().unwrap_or_else(|p| p.into_inner());
+    r.iter()
+        .any(|s| s.session_id == session_id && s.status == "terminated")
 }
 
 /// 子会话标记事件落档(descriptor/settled;重启恢复的判据;落盘经
 /// 日志持久化汇,锁内原子)
 fn commit_child_marker(log: &Arc<Mutex<EventLog>>, ty: &str, data: Value) {
-    if let Ok(mut l) = log.lock() {
+    // 恢复式取锁:中毒也取回原值落档(此前 if let Ok 在中毒时静默丢弃
+    // 子会话标记——重启后子代理状态无从恢复)
+    {
+        let mut l = log.lock().unwrap_or_else(|p| p.into_inner());
         // 归因事件照守卫约定标 ignorable:未登记类型不拒绝旧读取方重建日志
         let ev = EventEnvelope::new_ignorable(ty, now_ms(), data);
         let _ = l.append(ev);
@@ -989,10 +994,9 @@ where
     }
 
     fn next_id(&self) -> u64 {
-        self.registry
-            .lock()
-            .map(|r| r.iter().map(|s| s.id).max().unwrap_or(0) + 1)
-            .unwrap_or(1)
+        // 恢复式取锁:中毒也取回原值(此前中毒时恒从 1 续号,撞已有 id)
+        let r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        r.iter().map(|s| s.id).max().unwrap_or(0) + 1
     }
 
     /// 前台执行一次子代理任务:嵌套引擎 + 独立日志 + 窄化工具集,等结果。
@@ -1087,10 +1091,13 @@ where
             Err(LoopError::Cancelled) => "cancelled",
             Err(_) => "failed",
         };
-        if let Ok(mut r) = self.registry.lock()
-            && let Some(rec) = r.iter_mut().find(|s| s.id == id)
+        // 恢复式取锁:中毒也取回原值(此前 let-chain 在中毒时静默丢弃
+        // 状态更新)
         {
-            rec.status = status.into();
+            let mut r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(rec) = r.iter_mut().find(|s| s.id == id) {
+                rec.status = status.into();
+            }
         }
 
         match outcome {
@@ -1680,11 +1687,13 @@ pub fn deliver_to_registry_record(
                     .take(80)
                     .collect()
             });
-        if !summary.is_empty()
-            && let Ok(mut r) = registry.lock()
-            && let Some(rec) = r.iter_mut().find(|s| s.session_id == target)
-        {
-            rec.last_message = Some(summary);
+        if !summary.is_empty() {
+            // 恢复式取锁:中毒也取回原值(此前 let-chain 在中毒时静默
+            // 丢弃末条消息)
+            let mut r = registry.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(rec) = r.iter_mut().find(|s| s.session_id == target) {
+                rec.last_message = Some(summary);
+            }
         }
         registry.changed();
     }
@@ -1697,9 +1706,8 @@ fn deliver_to_registry_record_inner(
     text: &str,
     source: Value,
 ) -> Result<DeliveryKind, String> {
-    let Ok(r) = registry.lock() else {
-        return Err("registry unavailable".into());
-    };
+    // 恢复式取锁:中毒也取回原值(此前 let-else 以 registry unavailable 失败)
+    let r = registry.lock().unwrap_or_else(|p| p.into_inner());
     let Some(rec) = r.iter().find(|s| s.session_id == target) else {
         return Err(format!("agent {target} not found"));
     };
@@ -1796,9 +1804,9 @@ impl ToolPort for SubagentControlTool {
                 let Some(agent_id) = arguments["agent_id"].as_str() else {
                     return fail("interrupt_agent requires arguments.agent_id (string)".into());
                 };
-                let Ok(r) = self.registry.lock() else {
-                    return fail("registry unavailable".into());
-                };
+                // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                // registry unavailable 失败)
+                let r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // 打断已结束的子代理 = accepted no-op;只对正在跑的
                 // turn 打断(Notify 仅唤醒在途等待者,idle 时本就无事可停)
                 if let Some(rec) = r.iter().find(|s| s.session_id == agent_id)
@@ -1823,9 +1831,9 @@ impl ToolPort for SubagentControlTool {
                 // 等待(recv None)或当前 turn 收尾即落 terminated settled
                 // 退出(重启不复活);不可逆,重派 = 重新委派
                 let stop = {
-                    let Ok(mut r) = self.registry.lock() else {
-                        return fail("registry unavailable".into());
-                    };
+                    // 恢复式取锁:中毒也取回原值(此前 let-else 以
+                    // registry unavailable 失败)
+                    let mut r = self.registry.lock().unwrap_or_else(|p| p.into_inner());
                     match r.iter_mut().find(|s| s.session_id == agent_id) {
                         Some(rec) => {
                             if rec.status != "terminated" {

@@ -37,9 +37,9 @@ impl GoalTool {
             return;
         }
         self.restored = true;
-        let Ok(log) = self.log.lock() else {
-            return;
-        };
+        // 恢复式取锁:中毒也取回原值(此前 let-else 在中毒时把列表当成
+        // 空——下一次 goal/state 会覆盖掉已有目标)
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         let Some(ev) = log.iter().rev().find(|e| e.r#type == "goal/state") else {
             return;
         };
