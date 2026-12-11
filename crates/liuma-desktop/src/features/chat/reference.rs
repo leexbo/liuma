@@ -376,8 +376,72 @@ pub fn scan_workspace(root: &std::path::Path) -> Vec<FileCandidate> {
     out
 }
 
-/// fuzzy 排名:basename 精确/前缀/包含/全路径包含/子序列;
-/// 目录 +25。`query` 可为空(列根,按 kind 目录优先 + 字母序)。
+/// `@file` 候选索引缓存(纯状态机;扫盘与线程由 store 接线)。
+///
+/// 三个显式状态:Idle(无索引)→ Building(在途构建,持代次票)→
+/// Ready(有可用索引)。约定:
+/// - 刷新期间**保留旧索引**(补全卡立即可用,新索引建成后替换);
+/// - 候选只对**同一根**生效,根变化即视为无索引;
+/// - 构建结果凭票入账(根 + 代次),被更新的构建取代的迟到结果丢弃。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileIndexCache {
+    /// 已建成的索引(None = 尚无可用索引)
+    entry: Option<FileIndexEntry>,
+    /// 在途构建的票(根 + 代次;None = 无构建在途)
+    pending: Option<(std::path::PathBuf, u64)>,
+    /// 下一代次(单调递增,不复用)
+    next_generation: u64,
+}
+
+/// 一份建成的索引(根 + 候选)
+#[derive(Debug, Clone, PartialEq)]
+struct FileIndexEntry {
+    root: std::path::PathBuf,
+    cands: std::sync::Arc<[FileCandidate]>,
+}
+
+impl FileIndexCache {
+    /// `root` 的候选(索引已建成且根一致;否则 None)
+    pub fn candidates(&self, root: &std::path::Path) -> Option<&[FileCandidate]> {
+        self.entry
+            .as_ref()
+            .filter(|e| e.root == root)
+            .map(|e| e.cands.as_ref())
+    }
+
+    /// 发起一次构建,返回后台任务的票 `(根, 代次)`;调用方完成后凭票
+    /// 调 [`Self::finish_build`]。同根已有在途构建 → None(不重复建);
+    /// 在途的是别的根 → 取而代之(旧票随之作废)。
+    pub fn begin_build(&mut self, root: &std::path::Path) -> Option<(std::path::PathBuf, u64)> {
+        if self.pending.as_ref().is_some_and(|(r, _)| r == root) {
+            return None;
+        }
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let ticket = (root.to_path_buf(), generation);
+        self.pending = Some(ticket.clone());
+        Some(ticket)
+    }
+
+    /// 构建完成入账:票与在途构建一致才安装索引并返回 true;票已作废
+    /// (根已切换 / 被新构建取代 / 重复完成)则丢弃结果,返回 false。
+    pub fn finish_build(
+        &mut self,
+        root: std::path::PathBuf,
+        generation: u64,
+        cands: Vec<FileCandidate>,
+    ) -> bool {
+        if self.pending.as_ref() != Some(&(root.clone(), generation)) {
+            return false;
+        }
+        self.pending = None;
+        self.entry = Some(FileIndexEntry {
+            root,
+            cands: cands.into(),
+        });
+        true
+    }
+}
 pub fn rank_file_candidates(query: &str, candidates: &[FileCandidate]) -> Vec<FileCandidate> {
     let q = query.to_lowercase();
     let mut scored: Vec<(i64, usize, &FileCandidate)> = Vec::new();
@@ -852,6 +916,50 @@ mod tests {
             "target/ 应整体排除:{paths:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回归锁:索引缓存凭票入账——被取代/过期的构建结果丢弃,刷新期间
+    /// 旧索引保留,候选不跨根串用。
+    #[test]
+    fn file_index_cache_drops_stale_builds() {
+        let a = std::path::Path::new("/ws-a");
+        let b = std::path::Path::new("/ws-b");
+        let cand = |path: &str| FileCandidate {
+            path: path.into(),
+            is_dir: false,
+        };
+        let mut cache = FileIndexCache::default();
+        assert!(cache.candidates(a).is_none());
+
+        // 冷启动:发构建;在途期间仍无候选;同根不重复发
+        let (root, g1) = cache.begin_build(a).unwrap();
+        assert_eq!(root, a);
+        assert!(cache.candidates(a).is_none());
+        assert!(cache.begin_build(a).is_none(), "同根在途构建不得重复发起");
+
+        // 完成入账
+        assert!(cache.finish_build(a.into(), g1, vec![cand("a.rs")]));
+        assert_eq!(cache.candidates(a).unwrap()[0].path, "a.rs");
+        assert!(cache.candidates(b).is_none(), "候选不得跨根串用");
+
+        // 刷新在途时根切换:新根的构建取代旧票,旧结果丢弃且旧索引保留
+        let (_old, g2) = cache.begin_build(a).unwrap();
+        let (root_b, g3) = cache.begin_build(b).unwrap();
+        assert_eq!(root_b, b);
+        assert!(
+            !cache.finish_build(a.into(), g2, vec![cand("stale.rs")]),
+            "被取代的构建结果必须丢弃"
+        );
+        assert_eq!(
+            cache.candidates(a).unwrap()[0].path,
+            "a.rs",
+            "刷新失败不丢旧索引"
+        );
+        assert!(cache.finish_build(b.into(), g3, vec![cand("b.rs")]));
+        // 重复完成 / 过期代次:丢弃
+        assert!(!cache.finish_build(b.into(), g3, vec![]));
+        assert!(!cache.finish_build(b.into(), g1, vec![]));
+        assert_eq!(cache.candidates(b).unwrap()[0].path, "b.rs");
     }
 
     #[test]

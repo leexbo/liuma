@@ -1248,6 +1248,76 @@ fn at_completion_rows_truncate_and_cap(cx: &mut TestAppContext) {
     );
 }
 
+/// @file 候选索引回归锁:全盘候选来自**后台构建**的工作区索引,UI 线程
+/// 不扫盘(此前每次按键都在主线程同步 scan_workspace,上限 1 万条——
+/// 含大型 target/ 的工作区直接卡住输入)。锁两段:① 补全探测返回时
+/// 构建只在途(`cx.update` 不泵任务——同步扫盘在此处已能拿到候选);
+/// ② 泵任务后索引落地,补全卡拿到工作区里的真实文件。
+#[gpui_kit::test]
+fn at_file_index_arrives_from_background_build(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "at-index");
+    let ws = cx.update(|app| store.read(app).current_workspace_dir().expect("工作区根"));
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+    std::fs::write(ws.join("src/at_index_probe.rs"), "").expect("write probe");
+    let input = cx.update(|app| {
+        store
+            .read(app)
+            .chat
+            .composer_input
+            .clone()
+            .expect("composer 输入")
+    });
+    let probe = |app: &mut App| {
+        store.read(app).chat.at_completion.as_ref().and_then(|at| {
+            at.files
+                .iter()
+                .find(|f| f.path == "src/at_index_probe.rs")
+                .cloned()
+        })
+    };
+    // 触发前:无索引、无候选
+    assert!(cx.update(|app| store.read(app).chat.file_index.candidates(&ws).is_none()));
+    assert_eq!(cx.update(probe), None);
+
+    // 置入 `@` 前缀(光标置于末尾)并直接驱动补全探测(update 不泵任务)
+    wcx.update(|window, cx| {
+        use gpui_kit::component::RopeExt as _;
+        input.update(cx, |s, cx| {
+            s.set_value("@at_index_probe", window, cx);
+            let pos = s.text().offset_to_position("@at_index_probe".len());
+            s.set_cursor_position(pos, window, cx);
+        });
+    });
+    cx.update(|app| store.update(app, |st, cx| st.update_at_completion(cx)));
+    // ① UI 线程未同步扫盘:探测返回时构建仅在途,索引与候选都还没出现
+    cx.update(|app| {
+        let st = store.read(app);
+        assert!(
+            st.chat.file_index.candidates(&ws).is_none(),
+            "探测只应发起构建,不得同步建索引"
+        );
+        assert!(probe(app).is_none(), "候选不得在 UI 线程同步算出");
+    });
+
+    // ② 后台构建落地 → 补全卡重算候选(轮询有界)
+    let mut found = cx.update(probe);
+    for _ in 0..150 {
+        if found.is_some() {
+            break;
+        }
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        found = cx.update(probe);
+    }
+    assert!(
+        found.is_some(),
+        "后台索引建成后文件候选应含 src/at_index_probe.rs"
+    );
+    // 索引已入账且对应当前工作区根
+    assert!(cx.update(|app| store.read(app).chat.file_index.candidates(&ws).is_some()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// 提取文本中第一个 mermaid 围栏的源码(mermaid 插件卡片键的输入)
 fn first_mermaid_source(text: &str) -> Option<String> {
     let start = text.find("```mermaid")? + "```mermaid".len();

@@ -262,6 +262,11 @@ pub(crate) struct ChatStore {
     pub at_completion: Option<AtCompletion>,
     /// @ 补全打开时的 Enter 标志(渲染层消费:选中高亮项而非发送)
     pub enter_at_completion: bool,
+    /// @file 候选的工作区索引缓存(纯状态机见 reference::FileIndexCache;
+    /// 后台构建,UI 线程不扫盘——见 `ensure_file_index`)
+    pub file_index: super::reference::FileIndexCache,
+    /// 在途的索引构建任务(替换 = 取消旧构建)
+    file_index_task: Option<gpui_kit::Task<()>>,
     /// 最近复制成功的消息 key(图标 Copy→Check 反馈;定时清除)
     pub copied_key: Option<String>,
     /// 聊天正文右键「复制」抓取的选中文本(右键弹菜单时抓);App 级
@@ -427,6 +432,8 @@ impl Default for ChatStore {
             retry_tick: None,
             at_completion: None,
             enter_at_completion: false,
+            file_index: super::reference::FileIndexCache::default(),
+            file_index_task: None,
             copied_key: None,
             pending_copy_text: None,
             mermaid_viewer: None,
@@ -1881,6 +1888,12 @@ impl AppStore {
             cx.notify();
             return;
         };
+        // 补全卡由关到开:顺带后台刷新工作区索引(纳入新建文件;旧索引
+        // 照常服务)。索引冷/根切换时同样在此发起构建
+        let opening = self.chat.at_completion.is_none();
+        if let Some(root) = self.current_workspace_dir() {
+            self.ensure_file_index(&root, opening, cx);
+        }
         // 文件候选(quoted 与非 quoted 均列文件;quoted 时不列会话)
         let files = self.file_candidates(&hit.token.query);
         let sessions = if hit.token.quoted {
@@ -1897,15 +1910,52 @@ impl AppStore {
         cx.notify();
     }
 
+    /// 保证工作区文件索引可用:`root` 无索引(冷启动/根切换)或
+    /// `refresh`(补全卡刚打开)时发起后台构建。扫盘在后台线程——此前
+    /// 每次按键都在 UI 线程同步扫盘(上限 1 万条)。结果回主线程后凭票
+    /// 入账;补全卡仍开着则用新索引重算候选(未开则下次打开自然取到)。
+    fn ensure_file_index(&mut self, root: &std::path::Path, refresh: bool, cx: &mut Context<Self>) {
+        let cold = self.chat.file_index.candidates(root).is_none();
+        if !cold && !refresh {
+            return;
+        }
+        // 同根已有在途构建 → None(不重复建);在途的是别的根 → 取而代之
+        let Some((root, generation)) = self.chat.file_index.begin_build(root) else {
+            return;
+        };
+        let scan_root = root.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let cands = cx
+                .background_spawn(async move { super::reference::scan_workspace(&scan_root) })
+                .await;
+            this.update(cx, |st, cx| {
+                if !st.chat.file_index.finish_build(root, generation, cands) {
+                    return; // 票已作废(根切换 / 被新构建取代)
+                }
+                if st.chat.at_completion.is_some() {
+                    st.update_at_completion(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        // 替换 = drop 旧任务句柄 = 取消旧构建
+        self.chat.file_index_task = Some(task);
+    }
+
     /// @file 候选:query 含 `/` → 目录下钻(实时列目录);否则 fuzzy 全盘。
+    /// 全盘候选读工作区索引缓存(后台构建,见 [`Self::ensure_file_index`]):
+    /// 索引未建成时为空,建成后由构建回执重算补全卡。
     fn file_candidates(&self, query: &str) -> Vec<super::reference::FileCandidate> {
         let Some(root) = self.current_workspace_dir() else {
             return Vec::new();
         };
         if !query.contains('/') && !query.is_empty() {
-            // 无斜杠的模糊查询:全盘扫描 + fuzzy 排名
-            let cands = super::reference::scan_workspace(&root);
-            return super::reference::rank_file_candidates(query, &cands);
+            // 无斜杠的模糊查询:工作区索引 + fuzzy 排名
+            let Some(cands) = self.chat.file_index.candidates(&root) else {
+                return Vec::new();
+            };
+            return super::reference::rank_file_candidates(query, cands);
         }
         // 目录下钻:query 指明目录前缀(如 `src/`),列该目录的下一层
         let (base_prefix, _) = match query.rsplit_once('/') {
