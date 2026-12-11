@@ -1106,10 +1106,12 @@ impl LoopEngine {
             // 宿主 InstructionRuntimeState;触碰路径随本次消费传入。
             if let Some(provider) = &self.instructions_provider {
                 let touches = std::mem::take(&mut self.pending_touches);
-                if let Some(mut payload) = provider(&touches)
-                    && payload.get("id").and_then(|v| v.as_str()).is_none()
-                {
-                    payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
+                if let Some(mut payload) = provider(&touches) {
+                    // 缺 id 才补;提交无条件(此前 let 链把补 id 的条件
+                    // 带进了提交,自带 id 的载荷被静默丢弃)
+                    if payload.get("id").and_then(|v| v.as_str()).is_none() {
+                        payload["id"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
+                    }
                     Self::commit(
                         &self.log,
                         EventEnvelope::new("user/message", clock(), payload),
@@ -3865,5 +3867,58 @@ mod streaming_tests {
         // 经已持守卫计数(再锁同一线程即自死锁)
         let ends = l.iter().filter(|ev| ev.r#type == "turn/end").count();
         assert_eq!(ends, 1, "取消收尾必须恰好一条 turn/end");
+    }
+
+    /// 回归锁:workspace 指令 provider 产出的载荷自带 id 时,注入行照常落档。
+    /// 此处 let 链把「缺 id 才补」写成了「缺 id 才提交」——带 id 的载荷被
+    /// 静默丢弃(模型看不到那份指令)。skill 目录的同形注入写法正确,一并锁住
+    #[tokio::test]
+    async fn injected_payload_with_existing_id_is_committed() {
+        let log = Arc::new(Mutex::new(EventLog::new()));
+        let mut engine = LoopEngine::new(header(), Arc::clone(&log));
+        engine.set_instructions_provider(Box::new(|_: &[String]| {
+            Some(serde_json::json!({
+                "id": "instr-fixed-id",
+                "content": [{ "type": "text", "text": "workspace rules" }],
+                "source": { "kind": "instructions" },
+            }))
+        }));
+        engine.set_skill_catalog_provider(Box::new(|| {
+            Some(serde_json::json!({
+                "id": "catalog-fixed-id",
+                "content": [{ "type": "text", "text": "skills" }],
+                "source": { "kind": "skill-catalog" },
+            }))
+        }));
+        let clock = || 1i64;
+        let mut sink = |_: &EventEnvelope| {};
+        engine
+            .run_turn(
+                "hi",
+                None,
+                &[],
+                &[],
+                &[],
+                &mut ScriptedTransport(Vec::new()),
+                &mut NoTools,
+                &clock,
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        let events: Vec<EventEnvelope> = log.lock().unwrap().iter().collect();
+        let ids: Vec<&str> = events
+            .iter()
+            .filter(|ev| ev.r#type == "user/message")
+            .filter_map(|ev| ev.data["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"instr-fixed-id"),
+            "带 id 的 workspace 指令载荷应落档,实际 user/message id:{ids:?}"
+        );
+        assert!(
+            ids.contains(&"catalog-fixed-id"),
+            "带 id 的 skill 目录载荷应落档,实际 user/message id:{ids:?}"
+        );
     }
 }
