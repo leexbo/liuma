@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""verify-safety:SAFETY 注释门禁(镜像 clippy::undocumented_unsafe_blocks,
+按源码文本检查,不受目标平台 cfg 影响)。
+
+规则:每个**最外层** `unsafe { … }` 块、`unsafe impl`、`unsafe trait`
+之前,紧挨着的注释里须含 `SAFETY:`——写明这块代码凭什么成立。嵌套在
+unsafe 块里的 unsafe 不另要求。`unsafe fn`、`unsafe extern` 块、
+`#[unsafe(…)]` 属性不在本门范围(与 clippy 的这条 lint 同口径)。
+
+为什么 clippy 不够:clippy 只看得到当前平台参与编译的代码,而 CI 仅在
+macOS 上跑——`liuma-sandbox-winacl` 与 `cfg(windows)` /
+`cfg(target_os = "linux")` 下的代码从未被检查过。本门按文本检查,在
+任何平台上都覆盖全部源码;原生平台上的 clippy 仍是权威。
+
+「紧挨着」的判定:从 `unsafe` 往回,允许隔着同一条尚未写完的语句
+(`let ctx = unsafe {`,或 rustfmt 折行后 `let x: T =` 换行再 `unsafe`
+——clippy 同样接受注释放在语句首行上方)、注释与属性(`#[cfg(…)]`
+之类);中间出现以 `;` 结尾的完整代码行即视为隔断。
+
+例外:`unsafe` 所在行或其上一行写 `// verify-safety: allow: <理由>`;
+紧挨着的属性里带 `clippy::undocumented_unsafe_blocks` 的 allow / expect
+也算登记。作用于外层条目(函数、模块、crate 根)的 allow 本门不追踪,
+需要时用上面的注释登记。
+
+词法切分来自同目录的 `rustlex`,与 `verify-locks` 共用。
+
+用法:
+    python3 scripts/verify-safety              # 门禁
+    python3 scripts/verify-safety --self-test  # 门禁自测
+"""
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # 导入同目录模块不留 __pycache__
+from rustlex import lex
+
+REPO = Path(__file__).resolve().parent.parent
+
+# 代码里的 `{`、`}` 与独立的 `unsafe` 关键字
+TOKEN = re.compile(r"[{}]|(?<![\w])unsafe(?![\w])")
+IDENT = re.compile(r"\w+")
+SAFETY = "SAFETY:"
+ALLOW_MARK = "verify-safety: allow"
+CLIPPY_ALLOW = "undocumented_unsafe_blocks"
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _next_word(text: str, toks: list, k: int, pos: int) -> str:
+    """pos 之后的首个代码词(一个标识符或单个符号),越过空白与 trivia。"""
+    while k < len(toks):
+        tok = toks[k]
+        if tok.kind == "code":
+            i = max(pos, tok.start)
+            while i < tok.end:
+                if not text[i].isspace():
+                    if _is_ident_char(text[i]):
+                        return IDENT.match(text, i).group()
+                    return text[i]
+                i += 1
+        k += 1
+    return ""
+
+
+def _leading_trivia(text: str, toks: list, k: int, pos: int) -> list:
+    """`unsafe`(位于 toks[k] 的 pos 处)之前紧挨着的注释与属性。
+
+    中间隔着的代码只允许是「同一条尚未写完的语句」:unsafe 所在行上位于
+    它之前的前缀,或跨行写到 unsafe 这一行的前半截(clippy 同样接受注释
+    放在折行语句的首行上方)。中间出现以 `;` 结尾的完整行即视为隔断。
+    """
+    found = []
+    while k >= 0:
+        tok = toks[k]
+        if tok.kind != "code":
+            found.append(tok)
+        else:
+            between = text[tok.start : pos if tok.start <= pos < tok.end else tok.end]
+            if any(ln.rstrip().endswith(";") for ln in between.split("\n")[:-1]):
+                break
+        k -= 1
+    return found
+
+
+def check_source(text: str) -> list[tuple[int, str]]:
+    """扫一段 Rust 源码,返回缺 SAFETY 注释的 `(行号, 片段)`。"""
+    toks = list(lex(text))
+    lines = text.split("\n")
+    violations: list[tuple[int, str]] = []
+    depth = 0
+    open_unsafe: list[int] = []  # 各未闭合 unsafe 块的块内深度
+    for k, tok in enumerate(toks):
+        if tok.kind != "code":
+            continue
+        for m in TOKEN.finditer(text, tok.start, tok.end):
+            word = m.group()
+            pos = m.start()
+            if word == "{":
+                depth += 1
+                continue
+            if word == "}":
+                if open_unsafe and open_unsafe[-1] == depth:
+                    open_unsafe.pop()
+                depth -= 1
+                continue
+            if open_unsafe:
+                continue  # 嵌套在 unsafe 块内:只要求最外层
+            head = _next_word(text, toks, k, pos + len(word))
+            if head == "{":
+                kind, push = "unsafe block", True
+            elif head in ("impl", "trait"):
+                kind, push = f"unsafe {head}", False
+            else:
+                continue  # unsafe fn / unsafe extern:不在本门范围
+            if push:
+                open_unsafe.append(depth + 1)
+            line = text.count("\n", 0, pos) + 1
+            trivia = _leading_trivia(text, toks, k, pos)
+            documented = any(
+                t.kind == "comment" and SAFETY in text[t.start:t.end] for t in trivia
+            )
+            allowed = any(t.kind == "attr" and CLIPPY_ALLOW in text[t.start:t.end] for t in trivia)
+            marked = any(
+                ALLOW_MARK in lines[no] for no in (line - 2, line - 1) if 0 <= no < len(lines)
+            )
+            if not (documented or allowed or marked):
+                violations.append((line, f"{kind}: {lines[line - 1].strip()}"))
+    return violations
+
+
+def check(repo: Path) -> list[str]:
+    problems: list[str] = []
+    for path in sorted((repo / "crates").rglob("*.rs")):
+        if "target" in path.relative_to(repo).parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not re.search(r"(?<![\w])unsafe(?![\w])", text):
+            continue
+        for line, snippet in check_source(text):
+            problems.append(f"{path.relative_to(repo)}:{line}: {snippet}")
+    return problems
+
+
+def self_test() -> list[str]:
+    """夹具正反例:每条注明期望,返回失败项。"""
+    cases: list[tuple[str, str, int]] = [
+        # (标签, 源码, 期望违规数)
+        ("block-documented", "// SAFETY: 理由\nunsafe { f(); }", 0),
+        ("block-missing", "unsafe { f(); }", 1),
+        ("impl-documented", "// SAFETY: 理由\nunsafe impl Send for X {}", 0),
+        ("impl-missing", "unsafe impl Send for X {}", 1),
+        ("trait-documented", "/// SAFETY: 理由\nunsafe trait T {}", 0),
+        ("trait-missing", "unsafe trait T {}", 1),
+        ("nested-not-required", "// SAFETY: 外层\nunsafe { unsafe { f(); } }", 0),
+        ("nested-outer-missing", "unsafe { unsafe { f(); } }", 1),
+        ("comment-above-statement", "// SAFETY: 理由\nlet ctx = unsafe { f() };", 0),
+        ("comment-above-wrapped-statement", "// SAFETY: 理由\nlet x: T =\n    unsafe { f() };", 0),
+        ("same-line-block-comment", "let ctx = /* SAFETY: 理由 */ unsafe { f() };", 0),
+        ("comment-for-earlier-statement", "// SAFETY: 说的是 a\nlet a = 1;\nunsafe {}", 1),
+        ("code-crosses-line-above", "let a = 1 +\n    unsafe { f() };", 1),
+        ("attr-between", "/// SAFETY: 理由\n#[cfg(windows)]\nunsafe impl Send for X {}", 0),
+        ("attr-comment-between", "// SAFETY: 理由\n#[allow(clippy::all)]\nunsafe {}", 0),
+        ("safety-without-colon", "// SAFETY(测试基线): 理由\nunsafe {}", 1),
+        ("doc-comment", "/// 文档里提到 unsafe { } 也不算\nfn f() {}", 0),
+        ("string-and-raw-string", 'let s = "unsafe {"; let r = r#"unsafe {"#;', 0),
+        ("char-literal-brace-keeps-nesting",
+         "unsafe {\n    if c == '}' {\n        unsafe { g(); }\n    }\n}", 1),
+        ("nested-after-inner-block",
+         "// SAFETY: 外层\nunsafe {\n    if c { f(); }\n    unsafe { g(); }\n}", 0),
+        ("attr-unsafe-not-a-block", '#[unsafe(export_name = "x")]\npub extern "C" fn f() {}', 0),
+        ("unsafe-fn-and-pointer-type", "unsafe fn f() {}\nfn g(p: unsafe fn()) {}", 0),
+        ("unsafe-extern-block", 'unsafe extern "C" {\n    fn f();\n}', 0),
+        ("lifetime-in-prefix", "// SAFETY: 理由\nlet x: &'a T = unsafe { f() };", 0),
+        ("clippy-allow-attr", "#[allow(clippy::undocumented_unsafe_blocks)]\nunsafe {}", 0),
+        ("allow-marker", "// verify-safety: allow: 理由\nunsafe {}", 0),
+        ("allow-marker-does-not-leak",
+         "// verify-safety: allow: 理由\nunsafe {}\nunsafe {}", 1),
+        ("macro-body", "macro_rules! m {\n    () => {\n        // SAFETY: 理由\n        unsafe {}\n    };\n}", 0),
+        ("cfg-gated-code-is-checked", "#[cfg(windows)]\nunsafe {}", 1),
+        ("block-in-closure-argument",
+         "let x = foo(\n    bar,\n    // SAFETY: 理由\n    unsafe { baz() },\n);", 0),
+    ]
+    failures: list[str] = []
+    for tag, src, want in cases:
+        got = len(check_source(src))
+        if got != want:
+            failures.append(f"{tag}: 期望 {want} 处违规,实际 {got} 处")
+    # 路径选择:crates/ 下全部 .rs(含 tests/)都检查,target/ 跳过
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src_dir = root / "crates" / "liuma-x" / "src"
+        src_dir.mkdir(parents=True)
+        (src_dir / "tests").mkdir()
+        for rel in ("lib.rs", "tests/it.rs", "target/build/x.rs"):
+            (src_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src_dir / rel).write_text("unsafe {}\n", encoding="utf-8")
+        found = check(root)
+        if found != [
+            "crates/liuma-x/src/lib.rs:1: unsafe block: unsafe {}",
+            "crates/liuma-x/src/tests/it.rs:1: unsafe block: unsafe {}",
+        ]:
+            failures.append(f"path-selection: 实际 {found}")
+    return failures
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        failures = self_test()
+        for f in failures:
+            print(f"self-test failed: {f}")
+        print(f"verify-safety --self-test: {'FAILED' if failures else 'OK'}")
+        return 1 if failures else 0
+    problems = check(REPO)
+    for p in problems:
+        print(f"unsafe without safety comment: {p}")
+    print(f"verify-safety: {'FAILED' if problems else 'OK'}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

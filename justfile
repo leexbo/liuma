@@ -16,8 +16,9 @@ default:
 preflight:
     bash scripts/verify-preflight
 
-# verify 脚本全集:格式 / lint / 测试 / 契约 / e2e / 链接 / 桌面文案 / 锁恢复式门禁
-verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks
+# verify 脚本全集:格式 / lint / 测试 / 契约 / e2e / 链接 / 桌面文案 / 锁恢复式
+# 门禁 / SAFETY 注释门禁
+verify: fmt-check clippy test wit component-contracts e2e links desktop-i18n locks safety
     @echo "verify: ALL GREEN"
 
 # 桌面客户端(GPUI 原生 UI):构建 liuma-desktop;运行用 just desktop-run
@@ -50,6 +51,14 @@ links:
 locks:
     {{python}} scripts/verify-locks
     {{python}} scripts/verify-locks --self-test
+
+# SAFETY 注释门禁(镜像 clippy::undocumented_unsafe_blocks:每个最外层 unsafe
+# 块 / unsafe impl / unsafe trait 之前须有 `// SAFETY:` 论证)。clippy 只看
+# 当前平台参与编译的代码,而 CI 仅 macOS——Windows / Linux 专属代码靠本门
+# 按源码文本覆盖)+ 门禁自测(夹具正反例,防假绿)
+safety:
+    {{python}} scripts/verify-safety
+    {{python}} scripts/verify-safety --self-test
 
 # 桌面文案门禁(唯一文案系统 = rust-i18n;五条规则:CJK 零容忍 / 英文 chrome
 # 零容忍 / locale 键齐备 / 键闭环 / 占位闭环)+ 门禁自测(夹具正反例,防假绿)

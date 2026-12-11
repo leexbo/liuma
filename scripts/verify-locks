@@ -20,6 +20,9 @@
 外加 `--self-test`:用夹具逐条验证正反例,保证门禁自身不假绿
 (AGENTS「假绿」禁令)。
 
+词法切分(注释 / 字符串 / 属性的越过)来自同目录的 `rustlex`,与
+`verify-safety` 共用。
+
 用法:
     python3 scripts/verify-locks              # 门禁
     python3 scripts/verify-locks --self-test  # 门禁自测
@@ -29,9 +32,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # 导入同目录模块不留 __pycache__
+from rustlex import lex
+
 REPO = Path(__file__).resolve().parent.parent
 
-TEST_ATTR = re.compile(r"#\[cfg\(\s*(?:all\(\s*)?test\b")
+TEST_ATTR = re.compile(r"#!?\[cfg\(\s*(?:all\(\s*)?test\b")
 LOCK_CALL = re.compile(r"\.lock\(\)")
 STD_IO = re.compile(r"(?:stdin|stdout|stderr)(?:\(\))?\s*$")
 RECOVERABLE = re.compile(
@@ -39,61 +45,6 @@ RECOVERABLE = re.compile(
 )
 TOKIO = re.compile(r"\.lock\(\)\s*\.\s*await\b")
 ALLOW_MARK = "verify-locks: allow"
-
-
-def _raw_start(text: str, i: int) -> bool:
-    j = i + 1
-    while j < len(text) and text[j] == "#":
-        j += 1
-    return j < len(text) and text[j] == '"'
-
-
-def _read_string(text: str, i: int):
-    """读一个字符串字面量(i 指向 `r` 或开引号),返回终点后下标。"""
-    hashes = 0
-    if text[i] == "r":
-        j = i + 1
-        while j < len(text) and text[j] == "#":
-            hashes += 1
-            j += 1
-        i = j
-    i += 1
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            if hashes == 0:
-                return i + 1
-            if text.startswith('"' + "#" * hashes, i):
-                return i + 1 + hashes
-        if hashes == 0 and ch == "\\":
-            i += 2
-            continue
-        i += 1
-    return i
-
-
-def _skip_char_or_lifetime(text: str, i: int) -> int:
-    """越过字符面量或生命周期标注。"""
-    j = i + 1
-    n = len(text)
-    if j < n and (text[j].isalpha() or text[j] == "_"):
-        k = j
-        while k < n and (text[k].isalnum() or text[k] == "_"):
-            k += 1
-        if k >= n or text[k] != "'":
-            return k
-    while j < n:
-        c = text[j]
-        if c == "'":
-            return j + 1
-        if c == "\\":
-            j += 2
-            continue
-        if c == "\n":  # 未闭合:当作生命周期,交还扫描
-            return j
-        j += 1
-    return j
 
 
 def check_source(text: str) -> list[tuple[int, str]]:
@@ -105,102 +56,48 @@ def check_source(text: str) -> list[tuple[int, str]]:
         if ALLOW_MARK in ln:
             allow_lines.add(no)
 
-    i, n, line = 0, len(text), 1
+    line = 1
     depth = 0            # 花括号深度(只数 `{}`)
     test_attr_depth = None   # #[cfg(test)] 出现时的深度;None = 不在测试条目内
     test_block = False       # 测试条目的块是否已开过
-    while i < n:
-        ch = text[i]
-        if ch == "\n":
-            line += 1
-            i += 1
+    for kind, start, end, tok_line in lex(text):
+        line = tok_line
+        if kind != "code":
+            if kind == "attr" and TEST_ATTR.match(text, start):
+                if text[start + 1] == "!":
+                    # 内属性(如文件首的 `#![cfg(test)]`):其所在的条目
+                    # 整体是测试代码——外层块闭合时深度落到 depth-1
+                    test_attr_depth, test_block = depth - 1, True
+                else:
+                    test_attr_depth, test_block = depth, False
             continue
-        # ── 注释 ──
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i < n and text[i:i + 2] != "*/":
-                if text[i] == "\n":
-                    line += 1
-                i += 1
-            i += 2
-            continue
-        # ── 字符串 ──
-        if ch == '"' or (ch == "r" and _raw_start(text, i)):
-            start = i
-            i = _read_string(text, i)
-            line += text.count("\n", start, i)
-            continue
-        # ── 字符面量 / 生命周期 ──
-        if ch == "'":
-            start = i
-            i = _skip_char_or_lifetime(text, i)
-            line += text.count("\n", start, i)
-            continue
-        # ── 属性:整条越过(括号配对,内部不当代码扫);#[cfg(test)] 标记
-        #    其后的条目为测试条目。非测试属性不动测试状态(同一 item 可叠
-        #    多条属性,`#[cfg(test)]` 可能在其中任意一条)──
-        if ch == "#" and text.startswith("#[", i):
-            is_test = TEST_ATTR.match(text, i) is not None
-            j, brackets = i, 0
-            while j < n:
-                c = text[j]
-                if c == "[":
-                    brackets += 1
-                elif c == "]":
-                    brackets -= 1
-                    j += 1
-                    if brackets == 0:
-                        break
-                    continue
-                elif c == '"' or (c == "r" and _raw_start(text, j)):
-                    j = _read_string(text, j)
-                    continue
-                elif c == "\n":
-                    line += 1
-                j += 1
-            if is_test:
-                test_attr_depth = depth
-                test_block = False
-            i = j
-            continue
-        if ch == "#":
-            i += 1
-            continue
-        if ch == "{":
-            depth += 1
-            if test_attr_depth == depth - 1:
-                test_block = True
-            i += 1
-            continue
-        if ch == "}":
-            depth -= 1
-            if test_attr_depth is not None and depth <= test_attr_depth and test_block:
+        i = start
+        while i < end:
+            ch = text[i]
+            if ch == "\n":
+                line += 1
+            elif ch == "{":
+                depth += 1
+                if test_attr_depth == depth - 1:
+                    test_block = True
+            elif ch == "}":
+                depth -= 1
+                if test_attr_depth is not None and depth <= test_attr_depth and test_block:
+                    test_attr_depth = None
+            elif ch in ";," and depth == test_attr_depth and not test_block:
+                # 单行条目(use / 字段 / 变体):语句结束即测试条目结束
                 test_attr_depth = None
+            elif ch == "." and LOCK_CALL.match(text, i):
+                m = LOCK_CALL.match(text, i)
+                end_lock = m.end()
+                if test_attr_depth is None and not STD_IO.search(text, 0, i):
+                    if not TOKIO.match(text, i) and not RECOVERABLE.match(text, i):
+                        if not any(a in allow_lines for a in (line - 1, line)):
+                            snippet = lines[line - 1].strip()
+                            violations.append((line, snippet))
+                i = end_lock
+                continue
             i += 1
-            continue
-        if ch in ";," and depth == test_attr_depth and not test_block:
-            # 单行条目(use / 字段 / 变体):语句结束即测试条目结束
-            test_attr_depth = None
-            i += 1
-            continue
-        # ── 代码态里的 `.lock()` ──
-        if ch == "." and LOCK_CALL.match(text, i):
-            m = LOCK_CALL.match(text, i)
-            end = m.end()
-            in_test = test_attr_depth is not None
-            if not in_test and not STD_IO.search(text, 0, i):
-                if TOKIO.match(text, i) or RECOVERABLE.match(text, i):
-                    pass
-                elif not any(a in allow_lines for a in (line - 1, line)):
-                    snippet = lines[line - 1].strip()
-                    violations.append((line, snippet))
-            i = end
-            continue
-        i += 1
     return violations
 
 
@@ -272,6 +169,16 @@ def self_test() -> list[str]:
         ("nested-test-mod-scope-ends",
          "#[cfg(test)]\nmod tests {\n    fn h() { let _ = m.lock().unwrap(); }\n"
          "    #[cfg(test)]\n    fn h2() { let _ = m.lock().unwrap(); }\n}\n"
+         "fn prod(m: &M) { let _ = m.lock().unwrap(); }", 1),
+        ("inner-cfg-test-whole-file",
+         "#![cfg(test)]\nmod m {\n    fn h() { let _ = m.lock().unwrap(); }\n}\n", 0),
+        ("inner-attr-not-test",
+         "#![allow(dead_code)]\nfn prod(m: &M) { let _ = m.lock().unwrap(); }", 1),
+        ("comment-inside-attr",
+         "#[cfg(all(\n    test, // not a test of the scanner\n))]\n"
+         "fn h() { let _ = m.lock().unwrap(); }", 0),
+        ("char-literal-brace-does-not-close-scope",
+         "#[cfg(test)]\nfn h() { let c = '}'; }\n"
          "fn prod(m: &M) { let _ = m.lock().unwrap(); }", 1),
         ("allow-marker",
          "// verify-locks: allow: parking_lot 无中毒语义\nfn f() { let g = m.lock(); }", 0),
