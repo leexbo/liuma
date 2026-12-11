@@ -1069,6 +1069,60 @@ fn provider_editor_postures(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// 编辑卡的字段序(回归锁:`provider_editor` 按段拆分后,段序 = 原链上的
+/// 子元素顺序,而子元素顺序 = 视觉顺序)。内置添加卡自上而下:模式 Tab →
+/// API Key →「自定义设置」折叠头 →(展开)API 地址 → 模型块 → 页脚;
+/// 自定义添加卡:模式 Tab → 名称 → Base URL → API Key → 模型块 → 页脚;
+/// 页脚内「取消」在「应用」左侧同行
+#[gpui_kit::test]
+fn provider_editor_keeps_field_order(cx: &mut TestAppContext) {
+    fn box_of(wcx: &mut gpui_kit::VisualTestContext, sel: &'static str) -> Bounds<Pixels> {
+        // debug_bounds 只增不清:这里只比当下在场的元素,盒随每次绘制刷新
+        wcx.debug_bounds(sel)
+            .unwrap_or_else(|| panic!("{sel} 不在场"))
+    }
+    fn above(wcx: &mut gpui_kit::VisualTestContext, upper: &'static str, lower: &'static str) {
+        assert!(
+            box_of(wcx, upper).origin.y < box_of(wcx, lower).origin.y,
+            "{upper} 应在 {lower} 之上"
+        );
+    }
+    fn left_of(wcx: &mut gpui_kit::VisualTestContext, left: &'static str, right: &'static str) {
+        let (l, r) = (box_of(wcx, left), box_of(wcx, right));
+        assert!(l.origin.x < r.origin.x, "{left} 应在 {right} 之左");
+        let dy = f32::from(l.center().y) - f32::from(r.center().y);
+        assert!(dy.abs() < 1., "{left} 与 {right} 应同行(纵差 {dy})");
+    }
+    let (_store, mut wcx, root) = menu_harness(cx, "porder");
+    click_sel(&mut wcx, "settings-row");
+    settle(&mut wcx);
+    // 首运行的 setup 卡收起,走「添加提供方」(默认内置 Tab)
+    click_sel(&mut wcx, "provider-editor-cancel");
+    settle(&mut wcx);
+    click_sel(&mut wcx, "provider-add");
+    settle(&mut wcx);
+    above(&mut wcx, "provider-mode-custom", "field-key");
+    above(&mut wcx, "field-key", "builtin-advanced-toggle");
+    above(&mut wcx, "builtin-advanced-toggle", "provider-editor-apply");
+    left_of(&mut wcx, "provider-editor-cancel", "provider-editor-apply");
+    // 展开「自定义设置」:目录字段插在折叠头与页脚之间
+    click_sel(&mut wcx, "builtin-advanced-toggle");
+    settle(&mut wcx);
+    above(&mut wcx, "field-key", "builtin-advanced-toggle");
+    above(&mut wcx, "builtin-advanced-toggle", "field-builtin-url");
+    above(&mut wcx, "field-builtin-url", "models-fetch");
+    above(&mut wcx, "models-fetch", "provider-editor-apply");
+    // 切自定义 Tab:字段重建,名称 / Base URL / API Key 依次
+    click_sel(&mut wcx, "provider-mode-custom");
+    settle(&mut wcx);
+    above(&mut wcx, "provider-mode-custom", "field-name");
+    above(&mut wcx, "field-name", "field-url");
+    above(&mut wcx, "field-url", "field-key");
+    above(&mut wcx, "field-key", "models-fetch");
+    above(&mut wcx, "models-fetch", "provider-editor-apply");
+    left_of(&mut wcx, "provider-editor-cancel", "provider-editor-apply");
+    let _ = std::fs::remove_dir_all(root);
+}
 /// 每模型上下文窗口:模型行「窗口」chip 展开行内编辑,非法值行内报错且不落草稿,
 /// 合法值提交后随 provider 保存进 settings(`model_context_windows`)。
 /// 回归锁:窗口此前无设置页入口,只能手改设置文件。

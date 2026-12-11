@@ -1698,7 +1698,10 @@ pub(crate) fn add_block(store: &Entity<AppStore>, cx: &App) -> gpui_kit::AnyElem
 /// 编辑卡:内置模式(提供方下拉 + API 密钥 + 「自定义设置」折叠;
 /// 适配器与目录绑定)/ 自定义模式(名称 / Base URL / API Key / API 格式
 /// 三选 / 模型列表 / 计费端点,图3 字段序)。页脚右对齐 取消/应用。
-/// setup/添加卡共用(无标题行)
+/// setup/添加卡共用(无标题行)。
+///
+/// 本函数只排段序(子元素顺序 = 视觉顺序);各段的字段在同组的 `editor_*`
+/// 段函数里,经 [`EditorCtx`] 只读取值。
 pub(crate) fn provider_editor(
     store: &Entity<AppStore>,
     cx: &App,
@@ -1706,11 +1709,7 @@ pub(crate) fn provider_editor(
     setup: bool,
 ) -> impl IntoElement {
     let st = store.read(cx);
-    let (s_add_model, s_fetch, s_billing, s_kind) =
-        (store.clone(), store.clone(), store.clone(), store.clone());
-    let close_id = id.to_string();
-    let fetch_pid = id.to_string();
-    let billing_pid = id.to_string();
+    let ed = EditorCtx::new(store, st, id, setup);
     let editor_sel = if id.is_empty() {
         "provider-editor".to_string()
     } else {
@@ -1721,37 +1720,7 @@ pub(crate) fn provider_editor(
     } else {
         sid("provider-editor", id)
     };
-    let input_row =
-        |label: &str, slot: &Option<Entity<InputState>>, id_fmt: String| -> gpui_kit::AnyElement {
-            div()
-                .v_flex()
-                .gap(px(6.))
-                .child(field_label(label, cx))
-                .children(slot.as_ref().map(|e| {
-                    div()
-                        .debug_selector(move || id_fmt.clone())
-                        .child(Input::new(e))
-                }))
-                .into_any_element()
-        };
-    let builtin = st.settings.builtin_mode;
-    let adding = st.settings.adding_provider && id.is_empty();
-    let picked_id = st.settings.builtin_picked.clone();
-    let picked = liuma_core::settings::provider_catalog()
-        .into_iter()
-        .find(|e| e.id == picked_id);
-    // 高级段(模型列表 + 计费端点):自定义模式平铺;内置模式收进
-    // 「自定义设置」折叠
-    let advanced = || -> Vec<gpui_kit::AnyElement> {
-        vec![
-            section_divider(cx),
-            editor_models_block(store, cx, fetch_pid.clone()).into_any_element(),
-            section_divider(cx),
-            editor_billing_block(store, cx, id.to_string(), setup, billing_pid.clone())
-                .into_any_element(),
-        ]
-    };
-    let mut card = div()
+    let card = div()
         .id(editor_id)
         .debug_selector(move || editor_sel.clone())
         .v_flex()
@@ -1762,296 +1731,407 @@ pub(crate) fn provider_editor(
         })
         // 标题与列表卡一致:显示名(非 id)
         .when(!setup && !id.is_empty(), |el| {
-            let display = if builtin {
-                picked.as_ref().map(|e| e.display_name.clone())
-            } else {
-                st.settings
-                    .set_form_name
-                    .as_ref()
-                    .map(|i| i.read(cx).value().trim().to_string())
-                    .filter(|v| !v.is_empty())
-            };
-            let title = display.unwrap_or_else(|| id.to_string());
-            el.child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::label(cx))
-                    .child(title),
-            )
+            el.child(editor_title(&ed, cx))
         })
         // 添加态:分段模式 Tab(第三方目录 / 自定义 API)+ 模式导语
-        .when(adding, |el| {
-            let (s_tab_b, s_tab_c) = (store.clone(), store.clone());
-            el.child(
+        .when(ed.adding, |el| el.children(editor_mode_tabs(&ed, cx)))
+        // 内置模式:提供方下拉仅添加态(编辑态锁定为该厂商,不可改即
+        // 不展示;厂商名由卡头标题承担)
+        .when(ed.builtin && ed.adding, |el| {
+            el.child(editor_builtin_provider(&ed, cx))
+        })
+        .when(!ed.builtin, |el| el.children(editor_custom_source(&ed, cx)))
+        .child(editor_api_key(&ed, cx))
+        .when(ed.builtin, |el| {
+            el.children(editor_builtin_advanced(&ed, cx))
+        })
+        .when(!ed.builtin, |el| {
+            el.children(editor_custom_advanced(&ed, cx))
+        });
+    card.child(editor_footer(store, st, id)).into_any_element()
+}
+
+/// 编辑卡各段共用的只读上下文:路由 id、姿态(setup / 列表内编辑 /
+/// 添加态)、模式(内置 / 自定义)与内置模式下选中的目录项。取值集中在
+/// [`EditorCtx::new`] 一处,段函数只读——段与段之间不会各取各的
+struct EditorCtx<'a> {
+    /// store 句柄(段内的动作闭包各自 clone)
+    store: &'a Entity<AppStore>,
+    /// 调用方读出的 store 快照
+    st: &'a AppStore,
+    /// 路由 id(空 = setup / 添加卡)
+    id: &'a str,
+    /// setup 卡姿态(凭据必填,文案分叉)
+    setup: bool,
+    /// 内置模式(目录厂商;适配器与目录绑定)
+    builtin: bool,
+    /// 添加态(分段模式 Tab 仅此态出现)
+    adding: bool,
+    /// 内置模式下选中的目录项(空 = 目录缺失)
+    picked: Option<liuma_core::settings::CatalogEntry>,
+}
+
+impl<'a> EditorCtx<'a> {
+    fn new(store: &'a Entity<AppStore>, st: &'a AppStore, id: &'a str, setup: bool) -> Self {
+        let picked_id = st.settings.builtin_picked.clone();
+        Self {
+            store,
+            st,
+            id,
+            setup,
+            builtin: st.settings.builtin_mode,
+            adding: st.settings.adding_provider && id.is_empty(),
+            picked: liuma_core::settings::provider_catalog()
+                .into_iter()
+                .find(|e| e.id == picked_id),
+        }
+    }
+}
+
+/// 通用单字段行:标签在上、输入框在下(插槽为空则只画标签);输入框外层
+/// 挂 `selector` 供测试定位
+fn editor_input_row(
+    label: &str,
+    slot: &Option<Entity<InputState>>,
+    selector: String,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    div()
+        .v_flex()
+        .gap(px(6.))
+        .child(field_label(label, cx))
+        .children(slot.as_ref().map(|e| {
+            div()
+                .debug_selector(move || selector.clone())
+                .child(Input::new(e))
+        }))
+        .into_any_element()
+}
+
+/// 列表内编辑卡的标题行:显示名(非 id)——内置模式取目录项,自定义
+/// 模式取名称输入框(空则回落 id)
+fn editor_title(ed: &EditorCtx, cx: &App) -> gpui_kit::AnyElement {
+    let (builtin, id, st) = (ed.builtin, ed.id, ed.st);
+    let picked = &ed.picked;
+    let display = if builtin {
+        picked.as_ref().map(|e| e.display_name.clone())
+    } else {
+        st.settings
+            .set_form_name
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let title = display.unwrap_or_else(|| id.to_string());
+    div()
+        .text_size(px(15.))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(theme::label(cx))
+        .child(title)
+        .into_any_element()
+}
+
+/// 添加态的分段模式 Tab(第三方目录 / 自定义 API)+ 模式导语;点选
+/// 切换内置 / 自定义,连带重建表单字段
+fn editor_mode_tabs(ed: &EditorCtx, cx: &App) -> Vec<gpui_kit::AnyElement> {
+    let (store, builtin) = (ed.store, ed.builtin);
+    let (s_tab_b, s_tab_c) = (store.clone(), store.clone());
+    vec![
+        div()
+            .flex()
+            .self_start()
+            .gap(px(4.))
+            .p(px(2.))
+            .rounded(px(10.))
+            .bg(theme::layer(cx))
+            .child(
                 div()
+                    .id("provider-mode-builtin")
+                    .debug_selector(|| "provider-mode-builtin".to_string())
                     .flex()
-                    .self_start()
-                    .gap(px(4.))
-                    .p(px(2.))
-                    .rounded(px(10.))
-                    .bg(theme::layer(cx))
-                    .child(
-                        div()
-                            .id("provider-mode-builtin")
-                            .debug_selector(|| "provider-mode-builtin".to_string())
-                            .flex()
-                            .items_center()
-                            .px(px(12.))
-                            .h(px(28.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .when(builtin, |el| el.bg(theme::dock(cx)))
-                            .hover(|s| s.text_color(theme::label_2(cx)))
-                            .text_color(if builtin {
-                                theme::label(cx)
-                            } else {
-                                theme::caption(cx)
-                            })
-                            .child(t!("settings.provider_tab_builtin"))
-                            .on_click(move |_, window, cx| {
-                                s_tab_b.update(cx, |st, cx| {
-                                    st.switch_provider_add_mode(true, window, cx)
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("provider-mode-custom")
-                            .debug_selector(|| "provider-mode-custom".to_string())
-                            .flex()
-                            .items_center()
-                            .px(px(12.))
-                            .h(px(28.))
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .when(!builtin, |el| el.bg(theme::dock(cx)))
-                            .hover(|s| s.text_color(theme::label_2(cx)))
-                            .text_color(if builtin {
-                                theme::caption(cx)
-                            } else {
-                                theme::label(cx)
-                            })
-                            .child(t!("settings.provider_tab_custom"))
-                            .on_click(move |_, window, cx| {
-                                s_tab_c.update(cx, |st, cx| {
-                                    st.switch_provider_add_mode(false, window, cx)
-                                });
-                            }),
-                    ),
+                    .items_center()
+                    .px(px(12.))
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .when(builtin, |el| el.bg(theme::dock(cx)))
+                    .hover(|s| s.text_color(theme::label_2(cx)))
+                    .text_color(if builtin {
+                        theme::label(cx)
+                    } else {
+                        theme::caption(cx)
+                    })
+                    .child(t!("settings.provider_tab_builtin"))
+                    .on_click(move |_, window, cx| {
+                        s_tab_b.update(cx, |st, cx| st.switch_provider_add_mode(true, window, cx));
+                    }),
             )
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(theme::caption(cx))
-                    .child(if builtin {
-                        t!("settings.provider_explain_builtin").into_owned()
+                    .id("provider-mode-custom")
+                    .debug_selector(|| "provider-mode-custom".to_string())
+                    .flex()
+                    .items_center()
+                    .px(px(12.))
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .when(!builtin, |el| el.bg(theme::dock(cx)))
+                    .hover(|s| s.text_color(theme::label_2(cx)))
+                    .text_color(if builtin {
+                        theme::caption(cx)
                     } else {
-                        t!("settings.provider_explain_custom").into_owned()
+                        theme::label(cx)
+                    })
+                    .child(t!("settings.provider_tab_custom"))
+                    .on_click(move |_, window, cx| {
+                        s_tab_c.update(cx, |st, cx| st.switch_provider_add_mode(false, window, cx));
                     }),
             )
-        })
-        // 内置模式:提供方下拉仅添加态(编辑态锁定为该厂商,不可改即
-        // 不展示;厂商名由卡头标题承担)
-        .when(builtin && adding, |el| {
-            el.child(
-                div()
-                    .v_flex()
-                    .gap(px(6.))
-                    .child(field_label(t!("settings.provider_label"), cx))
-                    .children(st.settings.builtin_select.as_ref().map(|s| {
-                        div()
-                            .w(px(280.))
-                            .line_height(gpui_kit::relative(1.4))
-                            .child(Select::new(s))
-                    })),
-            )
-        })
-        .when(!builtin, |el| {
-            // Provider ID(仅添加态;编辑态 id 是路由键不可改,卡头已示)
-            el.when(id.is_empty(), |el| {
-                el.child(
-                    div()
-                        .v_flex()
-                        .gap(px(6.))
-                        .child(field_label(t!("settings.provider_id_label"), cx))
-                        .children(
-                            st.settings
-                                .set_form_id
-                                .as_ref()
-                                .map(|e| div().child(Input::new(e))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme::caption(cx))
-                                .child(t!("settings.provider_id_helper")),
-                        ),
-                )
+            .into_any_element(),
+        div()
+            .text_size(px(12.))
+            .text_color(theme::caption(cx))
+            .child(if builtin {
+                t!("settings.provider_explain_builtin").into_owned()
+            } else {
+                t!("settings.provider_explain_custom").into_owned()
             })
-            .child(input_row(
-                &t!("settings.name"),
-                &st.settings.set_form_name,
-                "field-name".into(),
-            ))
-            .child(input_row(
-                &t!("settings.provider_field_base_url"),
-                &st.settings.set_form_url,
-                "field-url".into(),
-            ))
-        })
-        .child(
+            .into_any_element(),
+    ]
+}
+
+/// 内置模式的提供方下拉(仅添加态;编辑态锁定为该厂商,厂商名由
+/// 卡头标题承担)
+fn editor_builtin_provider(ed: &EditorCtx, cx: &App) -> gpui_kit::AnyElement {
+    let st = ed.st;
+    div()
+        .v_flex()
+        .gap(px(6.))
+        .child(field_label(t!("settings.provider_label"), cx))
+        .children(st.settings.builtin_select.as_ref().map(|s| {
+            div()
+                .w(px(280.))
+                .line_height(gpui_kit::relative(1.4))
+                .child(Select::new(s))
+        }))
+        .into_any_element()
+}
+
+/// 自定义模式的来源段:Provider ID(仅添加态)/ 名称 / Base URL
+fn editor_custom_source(ed: &EditorCtx, cx: &App) -> Vec<gpui_kit::AnyElement> {
+    let (id, st) = (ed.id, ed.st);
+    let mut fields = Vec::new();
+    // Provider ID(仅添加态;编辑态 id 是路由键不可改,卡头已示)
+    if id.is_empty() {
+        fields.push(
             div()
                 .v_flex()
                 .gap(px(6.))
-                .child(field_label(
-                    if builtin {
-                        t!("settings.api_key")
-                    } else if setup {
-                        t!("settings.api_key_required")
-                    } else {
-                        t!("settings.api_key_plain")
-                    },
-                    cx,
-                ))
-                .children(st.settings.key_input.as_ref().map(|e| {
+                .child(field_label(t!("settings.provider_id_label"), cx))
+                .children(
+                    st.settings
+                        .set_form_id
+                        .as_ref()
+                        .map(|e| div().child(Input::new(e))),
+                )
+                .child(
                     div()
-                        .debug_selector(|| "field-key".to_string())
-                        .child(Input::new(e))
-                })),
-        )
-        .when(builtin, |el| {
-            // 「自定义设置」折叠:目录
-            // 契约字段只读展示——适配器与目录绑定,改写走自定义流
-            el.child(
-                div()
-                    .id("builtin-advanced-toggle")
-                    .debug_selector(|| "builtin-advanced-toggle".to_string())
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .text_color(theme::label_2(cx))
-                    .hover(|s| s.text_color(theme::label(cx)))
-                    .child(if st.settings.builtin_advanced_open {
-                        fixed(IconName::ChevronDown, 13.)
-                    } else {
-                        fixed(IconName::ChevronRight, 13.)
-                    })
-                    .child(t!("settings.advanced_section"))
-                    .on_mouse_down(gpui_kit::MouseButton::Left, {
-                        let s = store.clone();
-                        move |_, _, cx| {
-                            s.update(cx, |st, cx| {
-                                st.settings.builtin_advanced_open =
-                                    !st.settings.builtin_advanced_open;
-                                cx.notify();
-                            });
-                        }
-                    }),
-            )
-            .when(st.settings.builtin_advanced_open, |el| {
-                if let Some(entry) = &picked {
-                    el // API 地址可覆盖(空 = 目录默认);适配器与目录绑定只读
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap(px(6.))
-                                .child(field_label(t!("settings.provider_field_base_url"), cx))
-                                .children(st.settings.set_form_url.as_ref().map(|e| {
-                                    div()
-                                        .debug_selector(|| "field-builtin-url".to_string())
-                                        .child(Input::new(e))
-                                }))
-                                .child(url_protocol_hint(entry.dialect.as_str(), cx)),
-                        )
-                        // 模型清单可编辑草稿(目录预填打底,端点拉取更新,
-                        // 随「应用」落盘——模型列表会更新,不锁目录契约)
-                        .child(editor_models_block(store, cx, fetch_pid.clone()).into_any_element())
-                        .child(info_line(
-                            t!("settings.billing_preset"),
-                            if entry.billing.is_some() {
-                                t!("settings.billing_builtin").to_string()
-                            } else {
-                                t!("settings.billing_none").to_string()
-                            },
-                            cx,
-                        ))
-                        .when(
-                            matches!(
-                                entry.dialect.as_str(),
-                                "anthropic-messages" | "openai-responses"
-                            ),
-                            |el| el.child(hosted_tools_row(store, st, cx)),
-                        )
-                } else {
-                    el.child(caption_line(t!("settings.catalog_missing"), cx))
+                        .text_size(px(12.))
+                        .text_color(theme::caption(cx))
+                        .child(t!("settings.provider_id_helper")),
+                )
+                .into_any_element(),
+        );
+    }
+    fields.push(editor_input_row(
+        &t!("settings.name"),
+        &st.settings.set_form_name,
+        "field-name".into(),
+        cx,
+    ));
+    fields.push(editor_input_row(
+        &t!("settings.provider_field_base_url"),
+        &st.settings.set_form_url,
+        "field-url".into(),
+        cx,
+    ));
+    fields
+}
+
+/// 凭据段:API Key 输入。标签按模式 / 姿态取文案(内置 = 「API Key」;
+/// 自定义 setup 卡 = 必填;其余 = 可留空)
+fn editor_api_key(ed: &EditorCtx, cx: &App) -> gpui_kit::AnyElement {
+    let (builtin, setup, st) = (ed.builtin, ed.setup, ed.st);
+    div()
+        .v_flex()
+        .gap(px(6.))
+        .child(field_label(
+            if builtin {
+                t!("settings.api_key")
+            } else if setup {
+                t!("settings.api_key_required")
+            } else {
+                t!("settings.api_key_plain")
+            },
+            cx,
+        ))
+        .children(st.settings.key_input.as_ref().map(|e| {
+            div()
+                .debug_selector(|| "field-key".to_string())
+                .child(Input::new(e))
+        }))
+        .into_any_element()
+}
+
+/// 内置模式的「自定义设置」折叠:折叠头 + 开启态的目录契约字段(与
+/// 折叠头同级)——API 地址可覆盖(空 = 目录默认)、模型清单为可编辑
+/// 草稿、计费预设只读;适配器与目录绑定,改写走自定义流
+fn editor_builtin_advanced(ed: &EditorCtx, cx: &App) -> Vec<gpui_kit::AnyElement> {
+    let (store, st) = (ed.store, ed.st);
+    let picked = &ed.picked;
+    // 「自定义设置」折叠:目录
+    // 契约字段只读展示——适配器与目录绑定,改写走自定义流
+    let mut sections = vec![
+        div()
+            .id("builtin-advanced-toggle")
+            .debug_selector(|| "builtin-advanced-toggle".to_string())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(theme::label_2(cx))
+            .hover(|s| s.text_color(theme::label(cx)))
+            .child(if st.settings.builtin_advanced_open {
+                fixed(IconName::ChevronDown, 13.)
+            } else {
+                fixed(IconName::ChevronRight, 13.)
+            })
+            .child(t!("settings.advanced_section"))
+            .on_mouse_down(gpui_kit::MouseButton::Left, {
+                let s = store.clone();
+                move |_, _, cx| {
+                    s.update(cx, |st, cx| {
+                        st.settings.builtin_advanced_open = !st.settings.builtin_advanced_open;
+                        cx.notify();
+                    });
                 }
             })
-        })
-        .when(!builtin, |el| {
-            el.child(
+            .into_any_element(),
+    ];
+    if st.settings.builtin_advanced_open {
+        if let Some(entry) = &picked {
+            // API 地址可覆盖(空 = 目录默认);适配器与目录绑定只读
+            sections.extend([
                 div()
                     .v_flex()
                     .gap(px(6.))
-                    .child(field_label(t!("settings.api_format"), cx))
-                    .children(st.settings.dialect_select.as_ref().map(|s| {
+                    .child(field_label(t!("settings.provider_field_base_url"), cx))
+                    .children(st.settings.set_form_url.as_ref().map(|e| {
                         div()
-                            .w(px(280.))
-                            .line_height(gpui_kit::relative(1.4))
-                            .child(Select::new(s))
-                    })),
-            )
-            .children(advanced())
-            .when(
-                matches!(
-                    st.settings.set_form_dialect.as_str(),
-                    "anthropic-messages" | "openai-responses"
-                ),
-                |el| el.child(hosted_tools_row(store, st, cx)),
-            )
-        });
-    let _ = (&s_add_model, &s_fetch, &s_billing, &s_kind);
-    // 页脚:右对齐 取消/应用(官方 Button:Primary 变体自带 hover 降档)
+                            .debug_selector(|| "field-builtin-url".to_string())
+                            .child(Input::new(e))
+                    }))
+                    .child(url_protocol_hint(entry.dialect.as_str(), cx))
+                    .into_any_element(),
+                // 模型清单可编辑草稿(目录预填打底,端点拉取更新,
+                // 随「应用」落盘——模型列表会更新,不锁目录契约)
+                editor_models_block(store, cx, ed.id.to_string()).into_any_element(),
+                info_line(
+                    t!("settings.billing_preset"),
+                    if entry.billing.is_some() {
+                        t!("settings.billing_builtin").to_string()
+                    } else {
+                        t!("settings.billing_none").to_string()
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            ]);
+            if matches!(
+                entry.dialect.as_str(),
+                "anthropic-messages" | "openai-responses"
+            ) {
+                sections.push(hosted_tools_row(store, st, cx).into_any_element());
+            }
+        } else {
+            sections.push(caption_line(t!("settings.catalog_missing"), cx).into_any_element());
+        }
+    }
+    sections
+}
+
+/// 自定义模式的参数段:API 格式三选、模型列表、计费端点(后两者前隔
+/// 分节线);方言带服务端工具时附托管工具行
+fn editor_custom_advanced(ed: &EditorCtx, cx: &App) -> Vec<gpui_kit::AnyElement> {
+    let (store, st, id, setup) = (ed.store, ed.st, ed.id, ed.setup);
+    let mut sections = vec![
+        div()
+            .v_flex()
+            .gap(px(6.))
+            .child(field_label(t!("settings.api_format"), cx))
+            .children(st.settings.dialect_select.as_ref().map(|s| {
+                div()
+                    .w(px(280.))
+                    .line_height(gpui_kit::relative(1.4))
+                    .child(Select::new(s))
+            }))
+            .into_any_element(),
+        section_divider(cx),
+        editor_models_block(store, cx, id.to_string()).into_any_element(),
+        section_divider(cx),
+        editor_billing_block(store, cx, id.to_string(), setup, id.to_string()).into_any_element(),
+    ];
+    if matches!(
+        st.settings.set_form_dialect.as_str(),
+        "anthropic-messages" | "openai-responses"
+    ) {
+        sections.push(hosted_tools_row(store, st, cx).into_any_element());
+    }
+    sections
+}
+
+/// 页脚:右对齐 取消/应用(官方 Button:Primary 变体自带 hover 降档);
+/// 「应用」在添加态读作「创建」
+fn editor_footer(store: &Entity<AppStore>, st: &AppStore, id: &str) -> gpui_kit::AnyElement {
     let s_cancel = store.clone();
     let s_apply = store.clone();
+    let close_id = id.to_string();
     let cancel_label: gpui_kit::SharedString = t!("common.cancel").into_owned().into();
     let apply_label: gpui_kit::SharedString = if st.settings.adding_provider {
         t!("settings.create_provider").into_owned().into()
     } else {
         t!("common.apply").into_owned().into()
     };
-    card = card.child(
-        div()
-            .flex()
-            .justify_end()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                Button::new("provider-editor-cancel")
-                    .debug_selector(|| "provider-editor-cancel".to_string())
-                    .small()
-                    .label(cancel_label)
-                    .on_click(move |_, _, cx| {
-                        let id = close_id.clone();
-                        s_cancel.update(cx, |st, cx| st.close_provider_editor(&id, cx));
-                    }),
-            )
-            .child(
-                Button::new("provider-editor-apply")
-                    .debug_selector(|| "provider-editor-apply".to_string())
-                    .small()
-                    .primary()
-                    .label(apply_label)
-                    .on_click(move |_, _, cx| {
-                        s_apply.update(cx, |st, cx| st.apply_provider_editor(cx));
-                    }),
-            ),
-    );
-    card.into_any_element()
+    div()
+        .flex()
+        .justify_end()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            Button::new("provider-editor-cancel")
+                .debug_selector(|| "provider-editor-cancel".to_string())
+                .small()
+                .label(cancel_label)
+                .on_click(move |_, _, cx| {
+                    let id = close_id.clone();
+                    s_cancel.update(cx, |st, cx| st.close_provider_editor(&id, cx));
+                }),
+        )
+        .child(
+            Button::new("provider-editor-apply")
+                .debug_selector(|| "provider-editor-apply".to_string())
+                .small()
+                .primary()
+                .label(apply_label)
+                .on_click(move |_, _, cx| {
+                    s_apply.update(cx, |st, cx| st.apply_provider_editor(cx));
+                }),
+        )
+        .into_any_element()
 }
 
 /// 模型列表块(图2:空态虚线框;行删除;端点拉取 + 手动添加)
