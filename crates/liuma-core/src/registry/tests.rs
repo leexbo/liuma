@@ -2620,6 +2620,84 @@ async fn reopen_session_with_splice_events() {
     );
 }
 
+/// 读历史不需要模型:凭据缺席、装配不上的会话,history 退回盘上日志。
+///
+/// 回归:此前 history 只走 attach,没配 key 时整次读历史随装配一起失败
+/// ——桌面端启动即读首个会话,聊天区因此常驻一条「历史加载失败:…
+/// 凭据缺席」,而引导模态说的就是同一件事。会话不存在照旧报错(没有
+/// 可退的盘上日志)
+#[tokio::test]
+async fn history_without_credentials_reads_the_persisted_log() {
+    let ws = std::env::temp_dir().join(format!("liuma-core-nokey-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&ws).unwrap();
+    let sroot = std::env::temp_dir().join(format!(
+        "liuma-core-nokey-sroot-{}",
+        Uuid::new_v4().simple()
+    ));
+    let said = "没配 key 也要读得到这句";
+    let host1 = Arc::new(AppHost::new_at(ws.clone(), true, "test-key", sroot.clone()).unwrap());
+    host1.set_fake_script(script(&["hi"]));
+    let id = host1.create_session(None, None, None);
+    host1
+        .prompt(&id, &[json!({ "type": "text", "text": said })], "queue")
+        .await
+        .unwrap();
+    // 等 turn 落档(turn/end 上盘)——固定小睡在满载下会和 worker 抢跑
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !host1
+        .history(&id, None, 50)
+        .await
+        .is_ok_and(|p| p.events.iter().any(|e| e.event.ty == "turn/end"))
+    {
+        assert!(std::time::Instant::now() < deadline, "turn 未在时限内落档");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(host1);
+
+    // 模拟重启:真实模式、无任何凭据。工作区绑定的 provider 只认一个不存在
+    // 的环境变量——不依赖跑测试的机器设了哪些变量
+    let host2 = Arc::new(AppHost::new_at(ws, false, "", sroot).unwrap());
+    let nobody = ProviderEntry {
+        id: "nobody".into(),
+        base_url: "https://nobody.example/v1".into(),
+        dialect: "openai-completions".into(),
+        credential_ref: Some("env:LIUMA_TEST_ABSENT_API_KEY".into()),
+        api_key: None,
+        ..crate::settings::builtin_provider()
+    };
+    host2.upsert_provider(nobody).unwrap();
+    let ws_name = host2.workspace_names()[0].clone();
+    host2.set_workspace_provider(&ws_name, "nobody").unwrap();
+    assert!(
+        !host2.credential_status("nobody"),
+        "前置:该 provider 凭据缺席"
+    );
+
+    let page = host2
+        .history(&id, None, 50)
+        .await
+        .expect("装配不上也要读得到历史");
+    let users: Vec<String> = page
+        .events
+        .iter()
+        .filter(|e| e.event.ty == "user/message")
+        .map(|e| serde_json::to_string(&e.event).unwrap())
+        .collect();
+    assert!(
+        users.iter().any(|u| u.contains(said)),
+        "已落盘的用户消息应在场,实际 {users:?}"
+    );
+
+    // 会话不存在:没有可退的盘上日志
+    let missing = host2.history("s-missing", None, 50).await;
+    let got = format!("{missing:?}");
+    assert_eq!(
+        missing.err().map(|e| e.code),
+        Some("session-not-found".into()),
+        "会话不存在应照旧报错,实际 {got}"
+    );
+}
+
 /// 统计事件驱动推送:turn 内 turn/start/step/start/audit/call 落档
 /// 点推 session/stats(替代客户端轮询);推送值与 session_stats
 /// RPC 全量 fold 恒等(同一 apply 逻辑)

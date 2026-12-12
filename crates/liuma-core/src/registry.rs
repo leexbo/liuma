@@ -5758,15 +5758,15 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         Ok(out)
     }
 
-    /// session.history:附着(懒)→ 锁内窗口定位 + 窗口翻译(零克隆)
+    /// session.history:附着(懒;装配不上则退回盘上日志)→ 锁内窗口
+    /// 定位 + 窗口翻译(零克隆)
     pub async fn history(
         self: &Arc<Self>,
         session_id: &str,
         before_seq: Option<u64>,
         max_messages: usize,
     ) -> Result<HistoryValue, RpcError> {
-        let slot = self.attach(session_id)?;
-        let inner = slot.inner()?;
+        let log = self.history_log(session_id)?;
         // 模型/标题解析先于日志锁:二者现走日志 fold(session_route/
         // title/set),临界区内再入同锁 = 自锁( Mutex 不可重入)
         let model = self.session_model(session_id);
@@ -5775,7 +5775,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         // 窗口翻译走 for_each 借用单遍(prime 前缀 + 译窗口)——此前
         // 「整表 owned 展开 + 切片窗口」在 46 万事件会话上是每次请求
         // ~379MB 的瞬时分配。临界区无 await。
-        let l = inner.log.lock_recover();
+        let l = log.lock_recover();
         let cut = l.page_cut(before_seq, max_messages);
         let provider = ProviderInfo {
             provider: self.base.dialect.clone(),
@@ -5805,6 +5805,33 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             }),
             events,
         })
+    }
+
+    /// 历史读取用的日志:附着成功取槽内日志;装配不上(凭据缺席、传输
+    /// 组装失败……)则退回读盘上的日志。读历史不需要模型——装配失败
+    /// 不该把「看旧消息」一起拖死(引导未完成时桌面端每次启动都会读
+    /// 首个会话,聊天区因此常驻一条「历史加载失败」,而引导模态说的
+    /// 就是同一件事)。会话不存在照旧报错(没有可退的盘上日志);盘上
+    /// 日志也读不出,报的是装配的错(根因在前)。退回只管读:写路径经
+    /// [`AppHost::attach`] 照旧被拒
+    fn history_log(self: &Arc<Self>, id: &str) -> Result<Arc<Mutex<EventLog>>, RpcError> {
+        let attach_err = match self
+            .attach(id)
+            .and_then(|slot| Ok(slot.inner()?.log.clone()))
+        {
+            Ok(log) => return Ok(log),
+            Err(e) => e,
+        };
+        let path = self.slot_path(id);
+        if !path.exists() {
+            return Err(attach_err);
+        }
+        // 冷读与冷路径追加互斥(同 attach 的装配窗口,见 AppendLocks)
+        let append_lock = self.append_locks.lock_for(id);
+        let _guard = append_lock.lock_recover();
+        liuma_app::load_log(&path.display().to_string())
+            .map(|log| Arc::new(Mutex::new(log)))
+            .map_err(|_| attach_err)
     }
 
     /// session.export:导出原始会话日志(JSONL 文本;
