@@ -74,30 +74,8 @@ pub fn render(
                                 .child(crate::kits::i18n::t!("shell.hero_tagline")),
                         ),
                 )
-                // 首运行引导:凭据未配置时给出去设置的入口
-                .when(st.settings.needs_onboarding, |el| {
-                    let s = store.clone();
-                    el.child(
-                        div()
-                            .id("hero-onboarding")
-                            .flex()
-                            .h(px(28.))
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(theme::border(cx))
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(theme::warning(cx))
-                            .hover(|s| s.bg(theme::layer(cx)))
-                            .child(crate::kits::i18n::t!("shell.hero_no_key"))
-                            .on_click(move |_, window, cx| {
-                                s.update(cx, |st, cx| st.toggle_settings(window, cx));
-                            }),
-                    )
-                })
+                // 凭据未配置只以引导模态示人(shell/mod 的 onboarding_modal):
+                // 这里不另挂提示条——同一件事不说两遍
                 .child(
                     div()
                         .flex()

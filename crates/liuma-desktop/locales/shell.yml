@@ -64,10 +64,6 @@ shell:
     zh-CN: "所托必达，所行必录"
     en: "Every task delivered. Every step recorded."
 
-  hero_no_key:
-    zh-CN: "尚未配置 API key——前往设置"
-    en: "No API key yet — open Settings"
-
   api_key_input:
     zh-CN: "输入 API 密钥"
     en: "Enter API key"

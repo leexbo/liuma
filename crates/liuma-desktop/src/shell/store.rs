@@ -299,7 +299,7 @@ impl AppStore {
         store.state.sessions = sessions;
         // 工作区表 + 分支基线(标题栏下拉/StatusBar 徽标)
         store.refresh_workspaces();
-        // onboarding 基线(未引导且凭据缺席 → hero 引导条)
+        // onboarding 基线(未引导且凭据缺席 → 引导模态)
         store.settings.settings_snapshot = store.bridge.host().settings_view();
         store.recalc_onboarding();
         // 启动即完整打开首个**主**会话(history 折叠 + 统计),不再等点击。

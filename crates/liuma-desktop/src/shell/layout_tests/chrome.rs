@@ -650,6 +650,50 @@ fn onboarding_modal_later_completes(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// 凭据未配置只以引导模态示人:hero 区不随引导态增减内容。回归锁:曾按
+/// needs_onboarding 在 hero 另挂一条「尚未配置 API key」引导条,与模态
+/// 同条件并存(同一件事说两遍)——要求是只弹窗。引导条只有元素 id、
+/// 没有调试选择器,缺席断言看不到它;改以布局为证:模态是覆盖层,
+/// 「稍后配置」前后 hero 的预设 chip 应纹丝不动——hero 里多出任何随
+/// 引导态出现的东西,居中的整列都会被它顶得挪位
+#[gpui_kit::test]
+fn hero_stays_put_when_onboarding_ends(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness_onboarding(cx, "onboard-only");
+    assert!(
+        cx.update(|app| store.read(app).settings.needs_onboarding),
+        "前置:无凭据,处于引导态"
+    );
+    wcx.refresh().expect("刷新失败");
+    wcx.run_until_parked();
+    assert!(
+        wcx.debug_bounds("onboarding-card").is_some(),
+        "引导模态在场"
+    );
+    let with_modal = wcx.debug_bounds("hero-preset").expect("预设 chip 在场");
+    // 「稍后配置」:引导态结束,模态关闭
+    click_sel(&mut wcx, "onboarding-later");
+    wcx.run_until_parked();
+    wcx.refresh().expect("刷新失败");
+    wcx.run_until_parked();
+    assert!(
+        !cx.update(|app| store.read(app).settings.needs_onboarding),
+        "稍后配置后引导态结束"
+    );
+    let without_modal = wcx.debug_bounds("hero-preset").expect("预设 chip 在场");
+    assert_eq!(
+        (
+            f32::from(with_modal.origin.x),
+            f32::from(with_modal.origin.y)
+        ),
+        (
+            f32::from(without_modal.origin.x),
+            f32::from(without_modal.origin.y)
+        ),
+        "hero 不应随引导态变化:模态在场 {with_modal:?},关闭后 {without_modal:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// 统计异步回填行为锁:open_session 不得在 GPUI 线程同步算统计
 /// (session_stats 冷路径全量读+逐行解析日志再折叠两遍,大会话
 /// 切换瞬间即冻结);统计经后台计算回填,泵空后落表。同步实现下
