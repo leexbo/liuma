@@ -9,7 +9,7 @@
 
 ## 2. CI/CD 测试门禁 (Test Gates)
 
-执行管线：`fmt-check` -> `clippy` -> `test` -> `wit` -> `component-contracts` -> `e2e` -> `links`。
+执行管线：`fmt-check` -> `clippy` -> `test` -> `wit` -> `component-contracts` -> `e2e` -> `links` -> `desktop-i18n` -> `locks` -> `safety` -> `skips` -> `logging`。
 
 - **[L1-Unit]**: 纯逻辑校验（编解码 / 状态机 / 配置合并）。
 - **[L2-Contract]**: `tests/` 目录通过 Wasmtime 真实实例化，验证 World 语义、不变式与取消逻辑。
