@@ -190,9 +190,7 @@ impl AppStore {
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.settings_open = !self.settings.settings_open;
         if self.settings.settings_open {
-            self.settings.settings_snapshot = self.bridge.host().settings_view();
-            self.settings.cursor_steady = self.bridge.host().cursor_steady();
-            self.recalc_onboarding();
+            self.settings_refresh(cx);
             // 决策区是常驻表单(无「打开编辑卡」事件),开页落在该区即回填
             if self.settings.settings_nav == SettingsNav::Decision {
                 self.sync_decision_form(window, cx);
@@ -343,11 +341,14 @@ impl AppStore {
         }
     }
 
-    /// 设置快照重拉 + onboarding 重估
+    /// 设置快照重拉 + onboarding 重估 + setup 姿态对齐。快照只在这里
+    /// 落地(开设置页也走这里):setup 卡靠每次落地认领 / 交还编辑卡状态
     pub fn settings_refresh(&mut self, cx: &mut Context<Self>) {
+        let was = self.setup_provider();
         self.settings.settings_snapshot = self.bridge.host().settings_view();
         self.settings.cursor_steady = self.bridge.host().cursor_steady();
         self.recalc_onboarding();
+        self.sync_setup_posture(was, cx);
         cx.notify();
     }
 

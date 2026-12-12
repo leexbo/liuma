@@ -247,8 +247,65 @@ impl AppStore {
         self.provider_needs_setup(id) && !self.settings.dismissed_setup.contains(id)
     }
 
+    /// 处于 setup 姿态的 provider(至多一个:须为默认 provider)
+    pub(crate) fn setup_provider(&self) -> Option<String> {
+        let id = self.settings.settings_snapshot["defaultProvider"].as_str()?;
+        self.provider_setup_posture(id).then(|| id.to_string())
+    }
+
+    /// 编辑卡状态(表单预填 / key 输入 / 归属)只有一份:另开一张卡,
+    /// 姿态期的 setup 卡即让位——同其「取消」,本会话回退普通行。不让位
+    /// 则两张卡共用同一个 key 输入,setup 卡的「应用」还会落到另一张卡的
+    /// provider 上。`keep` = 正要打开的 provider(它自己处于姿态期除外)
+    fn yield_setup_card(&mut self, keep: Option<&str>) {
+        if let Some(id) = self.setup_provider()
+            && Some(id.as_str()) != keep
+        {
+            self.settings.dismissed_setup.insert(id);
+        }
+    }
+
+    /// 快照落地后对齐 setup 姿态与编辑卡状态(`was` = 落地前的 setup
+    /// provider;刷新点统一经 [`Self::settings_refresh`])。setup 卡不经
+    /// [`Self::open_provider_editor`] 入场:姿态成立时须由这里把编辑卡
+    /// 状态交给它——此前谁也不替它建 key 输入,「应用」也查不到归属
+    /// provider。姿态换人或结束(引导向导存了 key、外部改了
+    /// settings.yaml)时收回,不留一张没人打开的编辑卡
+    pub(crate) fn sync_setup_posture(&mut self, was: Option<String>, cx: &mut Context<Self>) {
+        // 姿态期这张卡的「编辑」入口不出现,状态是它的只可能是 setup 认领的
+        let now = self.setup_provider();
+        let held_by_setup = was.is_some()
+            && was != now
+            && was.as_deref() == self.settings.editing_provider.as_deref();
+        if held_by_setup {
+            self.settings.editing_provider = None;
+        }
+        if now.is_none() {
+            return;
+        }
+        // 刷新点多在回调里,手头没有 Window(建输入框、预填都要):推到
+        // 本拍更新结束后做,赶在下一帧绘制之前
+        let store = cx.entity().clone();
+        self.with_window_deferred(cx, move |window, cx| {
+            store.update(cx, |st, cx| st.enter_provider_setup(window, cx));
+        });
+    }
+
+    /// setup 姿态落地:按「打开编辑卡」给 setup 的 provider 备好表单、
+    /// key 输入与归属,卡上的「应用」才有对象。已是它的(重开设置页、
+    /// 无关刷新)则不动——不清用户已输入的 key
+    fn enter_provider_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.setup_provider() else {
+            return;
+        };
+        if self.settings.editing_provider.as_deref() != Some(id.as_str()) {
+            self.open_provider_editor(&id, window, cx);
+        }
+    }
+
     /// 打开行内编辑卡(编辑卡在行卡内展开;预填自定义字段,key 清空)
     pub fn open_provider_editor(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.yield_setup_card(Some(id));
         self.fill_provider_form(Some(id), window, cx);
         self.ensure_key_input(t!("settings.key_keep_placeholder"), window, cx);
         // 目录内厂商 = 内置卡(适配器与目录绑定);其余 = 自定义卡
@@ -338,6 +395,7 @@ impl AppStore {
 
     /// 打开添加卡(默认第三方目录 Tab;卡顶 Tab 可切自定义)
     pub fn open_provider_add_builtin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.yield_setup_card(None);
         self.fill_provider_form(None, window, cx);
         self.ensure_key_input(t!("settings.key_env_placeholder"), window, cx);
         self.settings.editing_provider = None;

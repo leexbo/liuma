@@ -1069,6 +1069,221 @@ fn provider_editor_postures(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// 快照里该 provider 的凭据是否就绪
+fn provider_ready(store: &Entity<AppStore>, cx: &mut TestAppContext, id: &str) -> bool {
+    cx.update(|app| {
+        store.read(app).settings.settings_snapshot["providers"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(id)))
+            .and_then(|p| p["credentialReady"].as_bool())
+            .unwrap_or(false)
+    })
+}
+
+/// 改写默认 provider(deepseek)的 key 并刷新快照。空串 = 清空(宿主语义:
+/// `None` 才是「保留已存值」)
+fn set_default_provider_key(store: &Entity<AppStore>, cx: &mut TestAppContext, key: &str) {
+    cx.update(|app| {
+        store.update(app, |st, cx| {
+            let mut ds = st
+                .bridge
+                .host()
+                .providers()
+                .into_iter()
+                .find(|p| p.id == "deepseek")
+                .expect("默认 provider 条目在场");
+            ds.api_key = Some(key.to_string());
+            st.bridge.host().upsert_provider(ds).expect("写入 provider");
+            st.settings_refresh(cx);
+        })
+    });
+}
+
+/// setup 卡是能用的编辑卡:首运行进设置页,卡上有 API key 输入框;输入后
+/// 「应用」把 key 落到该 provider,setup 姿态随即结束、回到普通行卡。
+///
+/// 回归:setup 姿态不经 `open_provider_editor` 入场,卡上只有「API 密钥」
+/// 标签(没有输入框),「应用」也查不到归属 provider 而空操作——引导里
+/// 点了「稍后配置」的人被横幅领到设置页,却无处填 key
+#[gpui_kit::test]
+fn setup_card_takes_the_key_and_applies_it(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "setupkey");
+    // 装配阶段那次刷新已替本进程认领过编辑卡状态;还原成「刚启动、尚无
+    // 刷新」的初态——上次选了「稍后配置」的第二次启动走的就是它:开
+    // 设置页之前没有任何刷新
+    cx.update(|app| {
+        store.update(app, |st, _| {
+            st.settings.editing_provider = None;
+            st.settings.key_input = None;
+            st.settings.key_input_placeholder.clear();
+        })
+    });
+    assert!(
+        !provider_ready(&store, cx, "deepseek"),
+        "fake 桥无凭据:默认 provider 应处于 setup 姿态"
+    );
+    assert!(
+        wcx.debug_bounds("provider-row-deepseek").is_none(),
+        "姿态期默认 provider 不画普通行卡(其后在场才算新画面)"
+    );
+    click_sel(&mut wcx, "settings-row");
+    settle(&mut wcx);
+    assert_eq!(
+        cx.update(|app| store.read(app).settings.editing_provider.clone())
+            .as_deref(),
+        Some("deepseek"),
+        "开设置页应把编辑卡状态交给 setup 的 provider"
+    );
+    let card = wcx
+        .debug_bounds("provider-setup-deepseek")
+        .expect("setup 卡在场");
+    let key = wcx
+        .debug_bounds("field-key")
+        .expect("setup 卡应有 API key 输入框");
+    assert!(
+        card.contains(&key.center()),
+        "key 输入框应画在 setup 卡内:卡 {card:?} 输入框 {key:?}"
+    );
+    // 输入 →「应用」:key 落到该 provider,姿态结束
+    click_sel(&mut wcx, "field-key");
+    settle(&mut wcx);
+    wcx.simulate_input("sk-setup-test");
+    settle(&mut wcx);
+    click_sel(&mut wcx, "provider-editor-apply");
+    settle(&mut wcx);
+    assert!(
+        provider_ready(&store, cx, "deepseek"),
+        "「应用」应把 key 写入 setup 的 provider"
+    );
+    assert!(
+        cx.update(|app| {
+            let st = store.read(app);
+            st.settings.editing_provider.is_none() && !st.provider_setup_posture("deepseek")
+        }),
+        "凭据就绪后 setup 姿态应结束"
+    );
+    wcx.debug_bounds("provider-row-deepseek")
+        .expect("setup 姿态结束后默认 provider 应回到普通行卡");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 姿态期另开「添加提供方」卡 = setup 卡让位(同其「取消」:本会话回退
+/// 普通行)。编辑卡状态只有一份,不让位则两张卡共用同一个 key 输入框
+#[gpui_kit::test]
+fn add_card_takes_over_from_the_setup_card(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "setupyieldadd");
+    click_sel(&mut wcx, "settings-row");
+    settle(&mut wcx);
+    assert!(
+        wcx.debug_bounds("provider-row-deepseek").is_none(),
+        "姿态期默认 provider 不画普通行卡(其后在场才算新画面)"
+    );
+    click_sel(&mut wcx, "provider-add");
+    settle(&mut wcx);
+    assert!(
+        cx.update(|app| {
+            let st = store.read(app);
+            st.settings.adding_provider
+                && st.settings.dismissed_setup.contains("deepseek")
+                && !st.provider_setup_posture("deepseek")
+        }),
+        "另开添加卡应让 setup 卡让位"
+    );
+    wcx.debug_bounds("provider-row-deepseek")
+        .expect("让位后默认 provider 应回到普通行卡");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 姿态期编辑另一行 = setup 卡让位:不让位则两张卡共用 key 输入,setup 卡
+/// 的「应用」会落到另一张卡的 provider 上
+#[gpui_kit::test]
+fn editing_another_row_takes_over_from_the_setup_card(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "setupyieldedit");
+    cx.update(|app| {
+        store.update(app, |st, cx| {
+            let mut glm = liuma_core::settings::builtin_provider();
+            glm.id = "glm".into();
+            glm.models = vec!["glm-5.3-flashx".into()];
+            st.bridge
+                .host()
+                .upsert_provider(glm)
+                .expect("写入 glm 条目");
+            st.settings_refresh(cx);
+        })
+    });
+    click_sel(&mut wcx, "settings-row");
+    settle(&mut wcx);
+    wcx.debug_bounds("provider-setup-deepseek")
+        .expect("无一家就绪:默认 provider 仍是 setup 卡");
+    assert!(
+        wcx.debug_bounds("provider-row-deepseek").is_none(),
+        "姿态期默认 provider 不画普通行卡(其后在场才算新画面)"
+    );
+    click_sel(&mut wcx, "provider-edit-glm");
+    settle(&mut wcx);
+    assert!(
+        cx.update(|app| {
+            let st = store.read(app);
+            st.settings.editing_provider.as_deref() == Some("glm")
+                && st.settings.dismissed_setup.contains("deepseek")
+        }),
+        "编辑另一行应让 setup 卡让位,编辑卡状态归 glm"
+    );
+    wcx.debug_bounds("provider-row-deepseek")
+        .expect("让位后默认 provider 应回到普通行卡");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// setup 姿态跟着快照走:凭据经别的途径就绪(引导向导、外部改
+/// settings.yaml)时姿态结束,它占着的编辑卡状态随之交还;凭据又缺席
+/// (外部清掉唯一的 key)时姿态回来,卡重新是活的——输入 key、应用即落盘
+#[gpui_kit::test]
+fn setup_posture_follows_the_snapshot(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "setupsnap");
+    // 就绪 → 姿态结束:交还编辑卡状态,不留一张没人打开的编辑卡
+    set_default_provider_key(&store, cx, "sk-ready");
+    assert!(provider_ready(&store, cx, "deepseek"));
+    assert!(
+        cx.update(|app| {
+            let st = store.read(app);
+            st.settings.editing_provider.is_none() && !st.provider_setup_posture("deepseek")
+        }),
+        "姿态结束应交还编辑卡状态"
+    );
+    // 缺席 → 姿态回来:卡是活的
+    set_default_provider_key(&store, cx, "");
+    assert!(!provider_ready(&store, cx, "deepseek"));
+    click_sel(&mut wcx, "settings-row");
+    settle(&mut wcx);
+    assert_eq!(
+        cx.update(|app| store.read(app).settings.editing_provider.clone())
+            .as_deref(),
+        Some("deepseek"),
+        "姿态回来应重新认领编辑卡状态"
+    );
+    let card = wcx
+        .debug_bounds("provider-setup-deepseek")
+        .expect("setup 卡在场");
+    let key = wcx
+        .debug_bounds("field-key")
+        .expect("setup 卡应有 API key 输入框");
+    assert!(
+        card.contains(&key.center()),
+        "key 输入框应画在 setup 卡内:卡 {card:?} 输入框 {key:?}"
+    );
+    click_sel(&mut wcx, "field-key");
+    settle(&mut wcx);
+    wcx.simulate_input("sk-back");
+    settle(&mut wcx);
+    click_sel(&mut wcx, "provider-editor-apply");
+    settle(&mut wcx);
+    assert!(
+        provider_ready(&store, cx, "deepseek"),
+        "「应用」应把 key 写入 setup 的 provider"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// 编辑卡的字段序(回归锁:`provider_editor` 按段拆分后,段序 = 原链上的
 /// 子元素顺序,而子元素顺序 = 视觉顺序)。内置添加卡自上而下:模式 Tab →
 /// API Key →「自定义设置」折叠头 →(展开)API 地址 → 模型块 → 页脚;
