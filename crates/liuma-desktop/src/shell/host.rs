@@ -182,12 +182,13 @@ impl HostBridge {
 
     /// host.describe 等价(直连组装;字段来源对齐 `proto` 描述面与 `registry` 各 getter)
     pub fn describe(&self) -> DescribeValue {
-        let info = self.host.provider_info();
+        // 默认工作区的生效路由(provider 与 model 同一对)
+        let route = self.host.default_route();
         DescribeValue {
             version: env!("CARGO_PKG_VERSION").into(),
             cwd: self.host.workspace().display().to_string(),
-            provider: Some(info.provider),
-            model: Some(info.model),
+            provider: Some(route.provider.id),
+            model: Some(route.model),
             models: self.host.models(),
             efforts: self.host.efforts(),
             permissions: self.host.permissions(),

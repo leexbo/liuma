@@ -13,10 +13,11 @@ use uuid::Uuid;
 
 use crate::proto::{SessionEvent, SurfaceOp};
 
-/// 模型源信息(assistant message 的 source 块)
+/// 模型源信息(assistant message 的 source 块;统计轮桶 routes 标签的
+/// 提供方半边)。由宿主按会话生效路由给出(`AppHost::route_info`)
 #[derive(Debug, Clone)]
 pub struct ProviderInfo {
-    /// provider 标识(dialect)
+    /// provider 标识(注册表 id)
     pub provider: String,
     /// 模型标识
     pub model: String,

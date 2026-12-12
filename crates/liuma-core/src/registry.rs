@@ -40,8 +40,8 @@ use crate::proto::{
     SessionSummary, SubscribedFrame,
 };
 use crate::settings::{
-    BillingConfig, BillingKind, BillingSnapshot, ProviderEntry, SettingsStore, json_path,
-    json_percent,
+    BillingConfig, BillingKind, BillingSnapshot, ProviderEntry, SettingsFile, SettingsStore,
+    json_path, json_percent,
 };
 use crate::stats;
 use crate::translate::{ProviderInfo, Translator};
@@ -916,6 +916,15 @@ pub fn recent_registered_workspace_at(sessions_root: &Path) -> Option<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|p| p.is_dir() && p.parent().is_some())
+}
+
+/// 生效路由:provider 与 model 恒成对出自同一来源([`AppHost::route_for`])
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// provider 注册表条目(装配走它的 base_url/dialect/凭据)
+    pub provider: ProviderEntry,
+    /// 模型标识
+    pub model: String,
 }
 
 /// provider 传输面指纹表(provider id → api_key/base_url/dialect 快照;
@@ -1817,7 +1826,13 @@ impl AppHost {
     /// provider 模型清单:**用户圈定清单**(设置页 models 字段)优先,
     /// 否则探测缓存;缺省 = 空。聊天模型选择器(describe.models)经此接上
     pub fn models_for(&self, provider_id: &str) -> Vec<String> {
-        let configured = self.settings.read().provider(Some(provider_id)).models;
+        self.models_in(&self.settings.read(), provider_id)
+    }
+
+    /// [`Self::models_for`] 的快照内形态:已持设置快照的解析链
+    /// ([`Self::route_for`])不再二次读设置
+    fn models_in(&self, s: &SettingsFile, provider_id: &str) -> Vec<String> {
+        let configured = s.provider(Some(provider_id)).models;
         if !configured.is_empty() {
             return configured;
         }
@@ -2001,16 +2016,99 @@ impl AppHost {
         resolve_credential(explicit, provider)
     }
 
-    /// 会话所属工作区的生效 provider(设置工作区默认 > 内置回落)
+    /// 会话所属工作区的生效 provider([`Self::route_for`] 的 provider 半边)
     fn provider_for(&self, ws: &Path) -> ProviderEntry {
-        let s = self.settings.read();
-        let key = project_key(&ws.display().to_string());
-        s.provider(s.workspace(&key).provider.as_deref())
+        self.route_for(ws).provider
     }
 
-    /// 默认工作区 provider(describe/新会话/启动探测)
+    /// 默认工作区的生效路由(describe / 启动探测的锚点):provider 与
+    /// model 恒为同一对
+    pub fn default_route(&self) -> Route {
+        self.route_for(&self.default_workspace())
+    }
+
+    /// 默认工作区 provider([`Self::default_route`] 的 provider 半边)
     fn default_provider(&self) -> ProviderEntry {
-        self.provider_for(&self.default_workspace())
+        self.default_route().provider
+    }
+
+    /// 工作区生效路由:provider 与 model **成对解析,两半同源**。
+    ///
+    /// 路由是一个值,不是两个各自回落的值。此前 provider 半边走
+    /// 「工作区默认 > 内置 deepseek」,model 半边走「工作区默认 > 默认
+    /// 工作区默认」,从没写过自己默认的工作区会被拼成
+    /// `{内置 provider, 另一家的模型}`——选择器显示那家模型已选中,请求
+    /// 却发往内置 provider,端点整轮 400(实测事故;同一类错配在遗留
+    /// 覆盖、悬空引用上各打过一次补丁,病根在这里)。
+    ///
+    /// 解析序,每级都从同一处取 provider 与 model,整对成立才采用:
+    /// 1. 本工作区默认([`Self::bound_route`]);
+    /// 2. 默认工作区默认(同口径;默认工作区即全局默认的所在);
+    /// 3. 内置回落:注册表 deepseek(缺席 = 合成条目)+ 装配默认模型。
+    ///
+    /// 工作区默认是「新会话的起点」而非某个会话的显式选择,陈旧值在
+    /// 此自愈;会话路由事件不经过这里,准入语义(清单漂移不换轨)不变
+    fn route_for(&self, ws: &Path) -> Route {
+        let s = self.settings.read();
+        if let Some(route) = self.bound_route(&s, &project_key(&ws.display().to_string())) {
+            return route;
+        }
+        let default = self.default_workspace();
+        if default != ws
+            && let Some(route) = self.bound_route(&s, &project_key(&default.display().to_string()))
+        {
+            return route;
+        }
+        let provider = s.provider(None);
+        let model = self.pick_model(&s, &provider, None);
+        Route { provider, model }
+    }
+
+    /// 工作区默认 → 成对路由([`Self::route_for`] 第 1/2 级的单一口径)。
+    /// 没有条目、或条目里 provider 与 model 都没写(只落了 preset /
+    /// effort 等非路由默认)= None:这个工作区没有自己的路由,由调用方
+    /// 顺延下一级;provider 写了却已不在册同样 = None——这对默认整体
+    /// 失效,不拿它的 model 去配别家;只写 model 没写 provider = 内置
+    /// provider 配该 model
+    fn bound_route(&self, s: &SettingsFile, key: &str) -> Option<Route> {
+        let d = s.workspaces.get(key)?;
+        if d.provider.is_none() && d.model.is_none() {
+            return None;
+        }
+        let provider = match d.provider.as_deref() {
+            Some(pid) => s.providers.iter().find(|p| p.id == pid)?.clone(),
+            None => s.provider(None),
+        };
+        let model = self.pick_model(s, &provider, d.model.clone());
+        Some(Route { provider, model })
+    }
+
+    /// provider 下的默认模型:候选序 = 配置值 > provider `default_model` >
+    /// 装配默认(`base.model`);清单在场时取第一个在清单内的,全不在 →
+    /// 清单首项(陈旧的默认模型名不外发),清单缺席 = 无从校验,取首个候选
+    fn pick_model(
+        &self,
+        s: &SettingsFile,
+        provider: &ProviderEntry,
+        configured: Option<String>,
+    ) -> String {
+        let list = self.models_in(s, &provider.id);
+        configured
+            .into_iter()
+            .chain(provider.default_model.clone())
+            .chain(Some(self.base.model.clone()))
+            .find(|m| list.is_empty() || list.iter().any(|x| x == m))
+            .or_else(|| list.first().cloned())
+            .unwrap_or_default()
+    }
+
+    /// 工作区(按名;未知 = 默认工作区)的生效路由:hero 态(选中工作区
+    /// 未开会话)的展示与写侧基准,与会话冷装配同取 [`Self::route_for`]
+    pub fn workspace_route(&self, ws_name: &str) -> Route {
+        let ws = self
+            .workspace_of(ws_name)
+            .unwrap_or_else(|| self.default_workspace());
+        self.route_for(&ws)
     }
 
     /// 工作区名 → 路径(默认工作区名 = basename)
@@ -2477,24 +2575,11 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         liuma_host::LiumaConfig::load(&ws.join("liuma.toml")).unwrap_or_default()
     }
 
-    /// 默认模型:settings 默认工作区默认 > provider 默认 > 装配默认;
-    /// 当前 provider 探测清单在场且不含配置值时回落清单首项
-    /// (避免使用不存在的陈旧默认模型名)
+    /// 默认模型 = 默认工作区生效路由的 model 半边(与
+    /// [`Self::default_provider`] 恒为同一对;解析口径见
+    /// [`Self::route_for`])
     pub fn default_model(&self) -> String {
-        let s = self.settings.read();
-        let key = project_key(&self.default_workspace().display().to_string());
-        let ws = s.workspace(&key);
-        let provider = s.provider(ws.provider.as_deref());
-        let configured = ws
-            .model
-            .clone()
-            .or_else(|| provider.default_model.clone())
-            .unwrap_or_else(|| self.base.model.clone());
-        let list = self.models_for(&provider.id);
-        if !list.is_empty() && !list.iter().any(|m| m == &configured) {
-            return list[0].clone();
-        }
-        configured
+        self.default_route().model
     }
 
     /// 会话当前模型(会话覆盖 > 工作区 liuma.toml > 设置工作区默认 > 默认模型)
@@ -2513,52 +2598,67 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         .flatten()
     }
 
-    /// 会话生效 provider(路由三元组的 provider 域):路由事件
-    /// 命中且条目在册 → 返回;条目已被移除(悬空)→ 装配无路可走,
-    /// 回落工作区默认 + 诊断(UI 据清单把该选择标为不可用,选择本身
-    /// 不改写);无路由事件 → 工作区默认
-    pub fn session_provider(&self, id: &str) -> ProviderEntry {
-        if let Some((pid, _)) = self.session_route(id) {
-            let entry = self.settings.read().provider(Some(&pid));
-            if entry.id == pid {
-                return entry;
+    /// 会话生效路由(provider + model 成对):装配、选择器与
+    /// `turn/start.route` 同取这一对,[`Self::session_provider`] /
+    /// [`Self::session_model`] 是它的两个半边。
+    ///
+    /// 合并序:会话路由事件 > 遗留侧车 model 覆盖 > 工作区 liuma.toml
+    /// 钉选 > 工作区默认路由([`Self::route_for`])。后三级只覆盖 model,
+    /// provider 恒为工作区默认路由的那一个。
+    ///
+    /// 路由事件命中且 provider 在册:原样采用(准入不改写:已存选择照常
+    /// 执行,清单漂移不换轨,错误明面呈现)。provider 已不在册 = 该选择
+    /// 无处可去,**整对**回落工作区默认路由(事件不改写:provider 日后
+    /// 同 id 重新入册,选择自行恢复)——此前只回落 provider 半边、model
+    /// 仍取事件,等于把被移除那家的模型名发给别家端点
+    pub fn resolve_route(&self, id: &str) -> Route {
+        let (ws_root, _) = self.resolve_session(id);
+        if let Some((pid, model)) = self.session_route(id) {
+            if let Some(provider) = self
+                .settings
+                .read()
+                .providers
+                .into_iter()
+                .find(|p| p.id == pid)
+            {
+                return Route { provider, model };
             }
-            warn!("[liuma-core] session {id} 路由 provider {pid} 已不在注册表,装配回落工作区默认");
+            warn!(
+                "[liuma-core] session {id} 路由 provider {pid} 已不在注册表,整对回落工作区默认路由"
+            );
         }
-        let (ws_root, _) = self.resolve_session(id);
-        self.provider_for(&ws_root)
-    }
-
-    /// 会话生效模型(路由三元组的 model 域):路由事件命中 →
-    /// 该选择(准入不改写,清单漂移不换轨);否则遗留侧车覆盖回落
-    /// (按工作区清单判一次,不合法弃用)→ liuma.toml 钉选 → 设置层
-    /// 工作区默认 → 出厂默认
-    pub fn session_model(&self, id: &str) -> String {
+        let fallback = self.route_for(&ws_root);
         self.load_session_overrides(id);
-        // 路由事件模型(准入不改写:已存选择照常执行,
-        // 清单漂移不换轨,错误明面呈现)
-        if let Some((_, m)) = self.session_route(id) {
-            return m;
-        }
-        let (ws_root, _) = self.resolve_session(id);
         // 遗留侧车 model 覆盖回落:旧不对称语义的产物(无配对 provider),
-        // 按当前工作区 provider 清单判一次,不合法弃用(迁移行为,非
-        // 运行时守卫;新写入经 set_route 永远成对且不落侧车)
+        // 按工作区默认路由的 provider 清单判一次,不合法弃用(迁移行为,
+        // 非运行时守卫;新写入经 set_route 永远成对且不落侧车)
         if let Some(m) = self.model_overrides.read_recover().get(id).cloned() {
-            let list = self.models_for(&self.provider_for(&ws_root).id);
+            let list = self.models_for(&fallback.provider.id);
             if list.is_empty() || list.iter().any(|x| x == &m) {
-                return m;
+                return Route {
+                    provider: fallback.provider,
+                    model: m,
+                };
             }
             warn!("[liuma-core] session {id} 遗留覆盖模型 {m} 不在当前 provider 清单,弃用(迁移)");
         }
         if let Some(m) = self.ws_config(&ws_root).model {
-            return m; // liuma.toml 显式钉选:文件级意图
+            return Route {
+                provider: fallback.provider,
+                model: m,
+            }; // liuma.toml 显式钉选:文件级意图
         }
-        let key = project_key(&ws_root.display().to_string());
-        if let Some(m) = self.settings.read().workspace(&key).model {
-            return m;
-        }
-        self.default_model()
+        fallback
+    }
+
+    /// 会话生效 provider([`Self::resolve_route`] 的 provider 半边)
+    pub fn session_provider(&self, id: &str) -> ProviderEntry {
+        self.resolve_route(id).provider
+    }
+
+    /// 会话生效模型([`Self::resolve_route`] 的 model 半边)
+    pub fn session_model(&self, id: &str) -> String {
+        self.resolve_route(id).model
     }
 
     /// 会话当前访问模式(fold 会话日志最后一个 sandbox/mode;无则默认
@@ -2575,8 +2675,10 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         if let Some(w) = self.ws_config(&ws_root).context_window.filter(|w| *w > 0) {
             return w;
         }
-        self.session_provider(id)
-            .context_window_for(&self.session_model(id))
+        let route = self.resolve_route(id);
+        route
+            .provider
+            .context_window_for(&route.model)
             .unwrap_or(liuma_compaction::DEFAULT_CONTEXT_WINDOW)
     }
 
@@ -4273,11 +4375,18 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         *self.fake_title.lock_recover() = title;
     }
 
-    /// 模型源信息(翻译器 assistant source 块)
-    pub fn provider_info(&self) -> ProviderInfo {
+    /// 会话的模型源信息(翻译器 assistant source 块、统计轮桶的
+    /// `provider/model` 标签):取该会话的生效路由([`Self::resolve_route`])。
+    ///
+    /// 此前共四处各拼一份:装配方言 + 默认模型(直播)、装配方言 + 会话
+    /// 模型(历史翻译)、provider id(冷读统计)、工作区 provider(基线)
+    /// ——会话切过模型后它产出的消息仍被标成默认模型,统计面板同一轮
+    /// 直播与冷读显示两个不同的提供方
+    pub fn route_info(&self, id: &str) -> ProviderInfo {
+        let route = self.resolve_route(id);
         ProviderInfo {
-            provider: self.base.dialect.clone(),
-            model: self.default_model(),
+            provider: route.provider.id,
+            model: route.model,
         }
     }
 
@@ -5027,12 +5136,12 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
 
         // 装配(同步;与 liuma chat 同配方;工作区/模型/preset/推理等级覆盖优先)
         let (ws_root, _) = self.resolve_session(id);
-        let provider = self.session_provider(id);
+        let Route { provider, model } = self.resolve_route(id);
         debug!(
             "[liuma-core] attach {} provider={} model={} effort={:?}",
             id,
             provider.id,
-            self.session_model(id),
+            model,
             self.session_effort(id)
         );
         let self_arc = Arc::clone(self);
@@ -5042,7 +5151,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             liuma_app::ResolveArgs {
                 workspace: Some(ws_root.display().to_string()),
                 session: Some(slot.path.display().to_string()),
-                model: Some(self.session_model(id)),
+                model: Some(model),
                 preset: Some(self.session_preset(id)),
                 reasoning_effort: self.session_effort(id),
                 base_url: cfg.base_url.clone().or(Some(provider.base_url.clone())),
@@ -5103,7 +5212,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                 port,
                 settings: Mutex::new(decision_settings),
             });
-        let provider_info = self.provider_info();
+        let provider_info = self.route_info(id);
         // 会话血缘(slot.path = session.jsonl 文件;header 在其所在目录):
         // 子代理不挂 skill 工具、不注入目录/手势(child 装配不含
         // tool-skill;subagent 会话技能菜单为空)
@@ -5769,7 +5878,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         let log = self.history_log(session_id)?;
         // 模型/标题解析先于日志锁:二者现走日志 fold(session_route/
         // title/set),临界区内再入同锁 = 自锁( Mutex 不可重入)
-        let model = self.session_model(session_id);
+        let route = self.route_info(session_id);
         let event_title = self.session_title(session_id);
         // 锁内零物化:边界定位走打包日志原生 page_cut(O(记录数) 零展开),
         // 窗口翻译走 for_each 借用单遍(prime 前缀 + 译窗口)——此前
@@ -5777,12 +5886,8 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         // ~379MB 的瞬时分配。临界区无 await。
         let l = log.lock_recover();
         let cut = l.page_cut(before_seq, max_messages);
-        let provider = ProviderInfo {
-            provider: self.base.dialect.clone(),
-            model,
-        };
         let events: Vec<HistoryEntry> =
-            crate::translate::translate_window_log(&provider, &l, cut, before_seq)
+            crate::translate::translate_window_log(&route, &l, cut, before_seq)
                 .into_iter()
                 .map(|event| HistoryEntry { event, view: None })
                 .collect();
@@ -6058,7 +6163,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         questions: &[liuma_tools::QuestionItem],
         timeout_sec: i64,
     ) -> Result<String, String> {
-        let provider_info = self.provider_info();
+        let provider_info = self.route_info(session_id);
         let log = {
             // attach 幂等(单飞闸):turn 内调用 = 热路径直返;夹具直呼则
             // 按需装配。问询要落档,必须先有日志面
@@ -6342,7 +6447,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         session_id: &str,
         plan: &str,
     ) -> Result<liuma_plan::PlanReviewDecision, String> {
-        let provider_info = self.provider_info();
+        let provider_info = self.route_info(session_id);
         let log = {
             let slots = self.sessions.read_recover();
             let Some(slot) = slots.get(session_id) else {
@@ -7461,7 +7566,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             let mut guards = self.subagent_translators.lock_recover();
             let translator = guards
                 .entry(session_id.to_string())
-                .or_insert_with(|| Translator::new(self.provider_info()));
+                .or_insert_with(|| Translator::new(self.route_info(session_id)));
             translator.translate(ev)
         };
         if let Some(event) = event
@@ -7745,8 +7850,8 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
                 .collect()
         };
         ids.sort();
-        let provider = self.provider_info();
         for (id, last_seq) in ids {
+            let provider = self.route_info(&id);
             out.push(frame(
                 "session/subscribed",
                 serde_json::to_value(SubscribedFrame {
@@ -8048,7 +8153,7 @@ if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             source: json!({ "kind": "ask-answer", "callId": l.call_id, "outcome": "answered" }),
             text,
         });
-        let provider = self.provider_info();
+        let provider = self.route_info(&session_id);
         ask_settle(
             &inner.log,
             &provider,
@@ -8253,7 +8358,7 @@ fn re_ask_continued(
     // 折叠,本条目在应答/取消前保持未决,重启可再次恢复)
     ask_settle(
         &inner.log,
-        &host.provider_info(),
+        &host.route_info(session_id),
         session_id,
         &host.mux,
         liuma_tools::ask_question::ask_requested_envelope(
@@ -10187,12 +10292,9 @@ async fn driver_loop(
                 live.bd.push(ev);
             });
         }
-        // routes 的提供方半边:会话生效 provider = 工作区当前 provider
-        // (会话级切换即 set_workspace_provider + 重附着,无独立会话覆盖)
-        let provider_label = host0
-            .provider_for(&host0.resolve_session(&session_id).0)
-            .id
-            .clone();
+        // routes 的提供方半边 = 会话生效路由的 provider(与 session_stats
+        // / 直播推送同源)
+        let provider_label = host0.resolve_route(&session_id).provider.id;
         let mux = host0.mux.clone();
         let sid = session_id.clone();
         // 4a 完整溯源模型:本 turn 的注入上下文队列(contexts,transient,不

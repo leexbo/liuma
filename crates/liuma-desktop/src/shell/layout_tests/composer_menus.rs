@@ -275,6 +275,142 @@ fn route_selection_sets_route_and_marks_unavailable(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// 路由成对解析的桌面回归锁(实测事故):默认工作区切到 GLM 后,在另一个
+/// 从没写过自己默认的工作区新建会话——模型与 provider 必须同属一家。
+/// 此前回落形态各拼各的:model 取宿主默认(默认工作区的模型),provider
+/// 取本工作区绑定(内置 deepseek),入口行显示「glm 模型 · DeepSeek ·
+/// 路由不可用」,发消息被 DeepSeek 以 400 拒绝
+#[gpui_kit::test]
+fn new_session_in_untouched_workspace_shows_a_paired_route(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = menu_harness(cx, "route-pair");
+    let host = cx.update(|app| store.read(app).bridge.host().clone());
+    // 第 1 步:默认工作区的会话里切到 GLM(默认跟随:默认工作区默认 = glm)
+    let first = cx.update(|app| {
+        store.update(app, |st, cx| {
+            let mut glm = liuma_core::settings::builtin_provider();
+            glm.id = "glm".into();
+            glm.models = vec!["glm-5.3-flash".into()];
+            st.bridge.host().upsert_provider(glm).unwrap();
+            let sid = st.bridge.host().create_session(None, None, None);
+            st.refresh_list(cx);
+            st.open_session(&sid, cx);
+            st.set_session_provider_model("glm", "glm-5.3-flash", cx);
+            sid
+        })
+    });
+    let switched = {
+        let mut switched = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(switched || std::time::Instant::now() >= deadline) {
+            cx.run_until_parked();
+            switched = host.resolve_route(&first).provider.id == "glm";
+            if !switched {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        switched
+    };
+    assert!(switched, "前置:默认工作区的会话已切到 GLM");
+
+    // 第 2 步:第二个工作区(从未在里面选过模型)→ hero 态
+    let ws2_dir = root.join("project");
+    std::fs::create_dir_all(&ws2_dir).expect("ws2 目录");
+    let ws2 = cx.update(|_| {
+        host.add_workspace(ws2_dir.to_str().expect("路径 utf-8"))
+            .expect("添加工作区")
+    });
+    cx.run_until_parked();
+    cx.update(|app| {
+        store.update(app, |st, cx| st.select_workspace(&ws2, cx));
+    });
+    cx.run_until_parked();
+    let hero = cx.update(|app| {
+        let cfg = store.read(app).current_cfg_or_default();
+        (cfg.provider, cfg.model)
+    });
+    assert_eq!(
+        hero,
+        ("glm".to_string(), "glm-5.3-flash".to_string()),
+        "hero 态:模型与 provider 须是默认工作区那一对"
+    );
+
+    // 第 3 步:在该工作区新建会话(无路由事件、无自己的默认);cfg 回包
+    // 经异步桥落地,轮询到态
+    let fresh = cx
+        .update(|app| {
+            store.update(app, |st, cx| st.create_session(cx));
+            store.read(app).state.current_id.clone()
+        })
+        .expect("新会话应已成为当前会话");
+    let got = {
+        let mut got = (String::new(), String::new());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while got.0.is_empty() && std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            got = cx.update(|app| {
+                let st = store.read(app);
+                match st.session_cfg_by_id.get(&fresh) {
+                    Some(c) => (c.provider.clone(), c.model.clone()),
+                    None => (String::new(), String::new()),
+                }
+            });
+            if got.0.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        got
+    };
+    assert_eq!(
+        got,
+        ("glm".to_string(), "glm-5.3-flash".to_string()),
+        "新会话的路由须整对跟随默认工作区"
+    );
+    assert_eq!(
+        host.resolve_route(&fresh).provider.id,
+        "glm",
+        "宿主装配用的 provider 与选择器一致"
+    );
+
+    // 入口行:模型旁的 provider 即其所属,不标「路由不可用」
+    click_sel(&mut wcx, "chip-model");
+    cx.run_until_parked();
+    wcx.refresh().expect("刷新失败");
+    cx.run_until_parked();
+    assert!(
+        wcx.debug_bounds("model-entry").is_some(),
+        "模型入口行未渲染"
+    );
+    assert!(
+        wcx.debug_bounds("route-unavailable").is_none(),
+        "路由成立,不得标不可用"
+    );
+    click_sel(&mut wcx, "chip-model");
+    cx.run_until_parked();
+
+    // 第 4 步:这个工作区后来有了自己的默认(hero 态选型,落盘成对),
+    // 与默认工作区不同——hero 显示取它自己那一对,不是默认工作区的模型
+    // 配本工作区的 provider
+    cx.update(|app| {
+        host.set_workspace_route(&ws2, "deepseek", "deepseek-v4-pro")
+            .expect("工作区默认成对落盘");
+        store.update(app, |st, cx| {
+            st.select_workspace(&ws2, cx);
+            st.settings_refresh(cx);
+        });
+    });
+    cx.run_until_parked();
+    let own = cx.update(|app| {
+        let cfg = store.read(app).current_cfg_or_default();
+        (cfg.provider, cfg.model)
+    });
+    assert_eq!(
+        own,
+        ("deepseek".to_string(), "deepseek-v4-pro".to_string()),
+        "hero 态:有自己默认的工作区显示它自己那一对"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// hero 模式(preset)选择:点 chip → 卡片 → 选「最小模式」→
 /// 宿主 override + 缓存回写 + 菜单关
 #[gpui_kit::test]

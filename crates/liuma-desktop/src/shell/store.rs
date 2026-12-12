@@ -882,9 +882,12 @@ impl AppStore {
         let host = self.bridge.host().clone();
         let sid = id.to_string();
         let rx = self.bridge.call(async move {
+            // provider 与 model 取同一次路由解析(成对;分两次取在设置
+            // 并发变更的窗口里会拼出两家的组合)
+            let route = host.resolve_route(&sid);
             let cfg = SessionCfg {
-                model: host.session_model(&sid),
-                provider: host.session_provider(&sid).id,
+                model: route.model,
+                provider: route.provider.id,
                 permission: host.session_permission(&sid),
                 effort: host.session_effort(&sid),
                 preset: host.session_preset(&sid),
@@ -903,32 +906,29 @@ impl AppStore {
         .detach();
     }
 
-    /// 当前会话配置展示值(缓存缺失时回落宿主默认形态)
+    /// 当前会话配置展示值(缓存缺失时回落**所在工作区的生效路由**:
+    /// hero 态,以及会话 cfg 回包落地前的形态)。此前 model 取宿主默认
+    /// (默认工作区的模型)、provider 取快照里本工作区的绑定——两半各
+    /// 拼各的,没有自己默认的工作区会显示成「别家模型 + 内置 provider
+    /// + 路由不可用」;现在同取宿主 [`AppHost::workspace_route`] 那一对
     pub fn current_cfg_or_default(&self) -> SessionCfg {
         self.state
             .current_id
             .as_deref()
             .and_then(|id| self.session_cfg_by_id.get(id))
             .cloned()
-            .unwrap_or_else(|| SessionCfg {
-                model: self
-                    .state
-                    .host_info
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "deepseek-chat".into()),
-                provider: self.settings.settings_snapshot["workspaceProviders"]
-                    [&self.effective_workspace()]
-                    .as_str()
-                    .unwrap_or_else(|| {
-                        self.settings.settings_snapshot["defaultProvider"]
-                            .as_str()
-                            .unwrap_or_default()
-                    })
-                    .to_string(),
-                permission: "workspace-write".into(),
-                effort: Some("high".into()),
-                preset: "standard".into(),
+            .unwrap_or_else(|| {
+                let route = self
+                    .bridge
+                    .host()
+                    .workspace_route(&self.effective_workspace());
+                SessionCfg {
+                    model: route.model,
+                    provider: route.provider.id,
+                    permission: "workspace-write".into(),
+                    effort: Some("high".into()),
+                    preset: "standard".into(),
+                }
             })
     }
 
@@ -1118,22 +1118,13 @@ impl AppStore {
         let ws = self.effective_workspace();
         let pid = provider_id.to_string();
         let m = model.to_string();
-        // provider 真变化判定:会话域取会话 provider,hero 域取快照默认
-        let prev = self
-            .state
-            .current_id
-            .as_deref()
-            .map(|id| host.session_provider(id).id)
-            .unwrap_or_else(|| {
-                self.settings.settings_snapshot["workspaceProviders"][&ws]
-                    .as_str()
-                    .unwrap_or_else(|| {
-                        self.settings.settings_snapshot["defaultProvider"]
-                            .as_str()
-                            .unwrap_or_default()
-                    })
-                    .to_string()
-            });
+        // provider 真变化判定:会话域取会话生效路由,hero 域取工作区生效
+        // 路由(同 [`Self::current_cfg_or_default`] 的回落形态,不在快照
+        // 上另拼一份)
+        let prev = match self.state.current_id.as_deref() {
+            Some(id) => host.resolve_route(id).provider.id,
+            None => host.workspace_route(&ws).provider.id,
+        };
         let provider_changed = prev != pid;
         let session_id = self.state.current_id.clone();
         let rx = self.bridge.call(async move {

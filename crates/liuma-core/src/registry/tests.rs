@@ -2763,6 +2763,9 @@ async fn stats_push_event_driven_and_consistent() {
     assert_eq!(list.len(), 1, "冷读全留轮桶");
     assert_eq!(list[0]["turn"], lt["turn"], "两路轮桶恒等");
     assert_eq!(list[0]["outputTokens"], lt["outputTokens"]);
+    // routes 标签的提供方半边另有专项锁:本用例跑在默认 provider 上,
+    // 装配方言与 provider id 同值,锁不住「直播取装配方言」的旁路
+    // (见 workspace_without_defaults_follows_the_default_workspace_route)
 }
 
 /// 队列串行:两个 prompt 依次各跑一个 turn
@@ -3883,8 +3886,281 @@ async fn set_route_pairs_writes_and_follows_default() {
     assert_eq!(host.session_model(&child), "glm-5.3-flash");
 }
 
-/// 路由 provider 悬空(条目被移除):装配面回落工作区默认(诊断),
-/// 选择本身不改写(model 仍取路由事件——准入语义)
+/// 路由成对解析(实测事故回归)。经过:首启动配好 deepseek,默认工作区
+/// 对话正常 → 新增 GLM,在默认工作区的会话里切到 GLM(默认跟随把默认
+/// 工作区的默认写成 glm)→ 在**另一个从未写过自己默认的工作区**新建
+/// 会话发消息,整轮 400。
+///
+/// 此前两半各走各的回落:provider 半边「工作区默认 > 内置 deepseek」,
+/// model 半边「工作区默认 > 默认工作区默认」,拼出
+/// `{deepseek, glm-5.3-flash}`——选择器显示 GLM 模型已选中,请求却发往
+/// DeepSeek(The supported API model names are…)。路由是一个值:没有
+/// 自己默认的工作区整对跟随默认工作区,引擎实跑的路由与之一致
+#[tokio::test]
+async fn workspace_without_defaults_follows_the_default_workspace_route() {
+    let host = temp_host("routepair");
+    host.ensure_models().await;
+    let mut glm = glm_provider();
+    glm.models = vec!["glm-5.3-flash".into(), "glm-5.4".into()];
+    host.settings.update(|s| s.providers.push(glm)).unwrap();
+    // 第二工作区:真实场景是用户正在开发的项目目录,从没在里面选过模型
+    let ws_name = add_second_workspace(&host, "routepair");
+
+    // 第 1 步:默认工作区,内置 provider,一对成立
+    let first = host.create_session(None, None, None);
+    assert_eq!(host.session_provider(&first).id, "deepseek");
+    assert_eq!(host.session_model(&first), "deepseek-v4-flash");
+
+    // 第 2 步:在那个会话里切到 GLM
+    host.set_route(&first, "glm", "glm-5.3-flash")
+        .await
+        .unwrap();
+
+    // 第 3 步:另一个工作区的新会话(无路由事件、无自己的默认)
+    let fresh = host.create_session(Some("s-fresh".into()), None, Some(ws_name.clone()));
+    assert_eq!(
+        host.session_provider(&fresh).id,
+        "glm",
+        "没有自己默认的工作区,provider 跟随默认工作区"
+    );
+    assert_eq!(host.session_model(&fresh), "glm-5.3-flash");
+
+    // 引擎实跑的路由(turn/start 落档的那一对)——事故现场就是这里错配
+    let mut mux = host.mux_subscribe();
+    host.prompt(&fresh, &[json!({ "type": "text", "text": "hi" })], "queue")
+        .await
+        .unwrap();
+    recv_until(&mut mux, |f| {
+        f.method == "session/event" && f.payload["event"]["type"] == "turn/end"
+    })
+    .await
+    .expect("turn/end 帧");
+    let closing = recv_until(&mut mux, |f| f.method == "session/stats")
+        .await
+        .expect("turn/end 触发的统计推送");
+    let live_routes = closing.payload["stats"]["lastTurn"]["routes"].clone();
+
+    let log = load_envelopes(&host.session_log_path(&fresh)).expect("会话日志");
+    let route = log
+        .iter()
+        .find(|e| e.r#type == "turn/start")
+        .map(|e| e.data["route"].clone());
+    assert_eq!(
+        route,
+        Some(json!({ "provider": "glm", "model": "glm-5.3-flash" })),
+        "引擎实跑路由必须是 GLM 那一对"
+    );
+    assert!(
+        log.iter().all(|e| e.r#type != "turn/error"),
+        "路由成立,回合不得失败"
+    );
+
+    // 路由的三个旁路展示同取会话路由(此前各拼一份:直播轮桶标签取
+    // 装配方言、消息 source 块取装配方言 + 默认模型):统计面板
+    // 「提供商/模型」一行直播与冷读两个值,会话切过模型后它产出的
+    // 消息仍被标成默认模型
+    assert_eq!(
+        live_routes,
+        json!(["glm/glm-5.3-flash"]),
+        "直播轮桶的 provider/model 标签取会话路由"
+    );
+    let rpc = host.session_stats(&fresh).expect("RPC 统计");
+    assert_eq!(
+        rpc["turnList"][0]["routes"], live_routes,
+        "冷读与直播的轮桶标签恒等"
+    );
+    let page = host.history(&fresh, None, 50).await.unwrap();
+    let source = page
+        .events
+        .iter()
+        .find(|e| e.event.ty == "assistant/message")
+        .map(|e| e.event.data["message"]["source"].clone());
+    assert_eq!(
+        source,
+        Some(json!({
+            "kind": "model",
+            "provider": "glm",
+            "model": "glm-5.3-flash",
+        })),
+        "assistant 消息的 source 块取会话路由"
+    );
+}
+
+/// 成对解析的同类现场,逐个锁住:任何一级都不得拿一家的 provider 去配
+/// 另一家的 model
+#[tokio::test]
+async fn partial_and_dangling_workspace_defaults_stay_paired() {
+    let host = temp_host("routepartial");
+    host.ensure_models().await;
+    let mut glm = glm_provider();
+    glm.models = vec!["glm-5.3-flash".into(), "glm-5.4".into()];
+    host.settings
+        .update(|s| {
+            s.providers.push(glm);
+            s.providers.push(kimi_provider());
+        })
+        .unwrap();
+    let ws_name = add_second_workspace(&host, "routepartial");
+    let key = project_key(&host.workspace_of(&ws_name).unwrap().display().to_string());
+    // 默认工作区先落到 deepseek-v4-pro,让「串到默认工作区的模型」可见
+    host.set_workspace_model(&host.default_workspace_name(), "deepseek-v4-pro")
+        .unwrap();
+    let fresh = || host.create_session(Some("s-fresh".into()), None, Some(ws_name.clone()));
+
+    // 只写 provider 不写 model:模型取该 provider 自己的,不取默认工作区的
+    host.settings
+        .update(|s| {
+            s.workspaces.insert(
+                key.clone(),
+                crate::settings::WorkspaceDefaults {
+                    provider: Some("glm".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let s = fresh();
+    assert_eq!(host.session_provider(&s).id, "glm");
+    assert_eq!(host.session_model(&s), "glm-5.3-flash", "取 GLM 清单首项");
+
+    // 单拨切 provider 后残留旧 provider 的 model:set_workspace_provider
+    // 只改 provider 半边,读侧不得把 deepseek 的模型名发给 GLM
+    host.settings
+        .update(|s| {
+            s.workspaces.insert(
+                key.clone(),
+                crate::settings::WorkspaceDefaults {
+                    provider: Some("deepseek".into()),
+                    model: Some("deepseek-v4-pro".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    host.set_workspace_provider(&ws_name, "glm").unwrap();
+    let s = fresh();
+    assert_eq!(
+        (
+            host.session_provider(&s).id.as_str(),
+            host.session_model(&s).as_str()
+        ),
+        ("glm", "glm-5.3-flash"),
+        "换 provider 后模型须跟着落到该 provider 的清单"
+    );
+
+    // 工作区绑定的 provider 已被移除:这对默认整体失效,整对跟随默认
+    // 工作区——不是「内置 provider + kimi 的模型名」
+    host.settings
+        .update(|s| {
+            s.workspaces.insert(
+                key.clone(),
+                crate::settings::WorkspaceDefaults {
+                    provider: Some("kimi".into()),
+                    model: Some("kimi-k2".into()),
+                    ..Default::default()
+                },
+            );
+            s.providers.retain(|p| p.id != "kimi");
+        })
+        .unwrap();
+    let s = fresh();
+    assert_eq!(host.session_provider(&s).id, "deepseek");
+    assert_eq!(
+        host.session_model(&s),
+        "deepseek-v4-pro",
+        "整对跟随默认工作区"
+    );
+
+    // 视图与装配同源:快照报的生效 provider 即装配用的那一个
+    assert_eq!(
+        host.settings_view()["workspaceProviders"][ws_name.as_str()],
+        "deepseek"
+    );
+    host.settings.update(|s| s.workspaces.remove(&key)).unwrap();
+    host.set_workspace_route(&host.default_workspace_name(), "glm", "glm-5.4")
+        .unwrap();
+    assert_eq!(
+        host.settings_view()["workspaceProviders"][ws_name.as_str()],
+        "glm",
+        "无默认的工作区在快照里同样跟随默认工作区"
+    );
+}
+
+/// 给宿主加第二个工作区(返回工作区名):「从没写过自己默认的工作区」
+/// 现场(真实场景 = 用户正在开发的项目目录)
+fn add_second_workspace(host: &AppHost, tag: &str) -> String {
+    let project = host
+        .workspace
+        .parent()
+        .unwrap_or(&host.workspace)
+        .join(format!("liuma-core-{tag}-proj-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&project).unwrap();
+    host.add_workspace(project.to_str().unwrap()).unwrap()
+}
+
+/// 统计轮桶标签的提供方半边 = 会话生效路由(直播与冷读同源)。会话
+/// 自己选的 provider 与工作区默认不同时,直播曾按工作区 provider 标注
+/// ——同一轮对话,面板里的「提供商/模型」随打开方式变
+#[tokio::test]
+async fn stats_label_follows_the_session_route() {
+    let host = temp_host("statslabel");
+    host.ensure_models().await;
+    let mut glm = glm_provider();
+    glm.models = vec!["glm-5.3-flash".into()];
+    host.settings.update(|s| s.providers.push(glm)).unwrap();
+    let ws_name = add_second_workspace(&host, "statslabel");
+    // 这个会话自己选了 deepseek;随后工作区默认(hero 态)改到 GLM——
+    // 持显式路由的会话不受影响
+    let id = host.create_session(Some("s-own".into()), None, Some(ws_name.clone()));
+    host.set_route(&id, "deepseek", "deepseek-v4-pro")
+        .await
+        .unwrap();
+    host.set_workspace_route(&ws_name, "glm", "glm-5.3-flash")
+        .unwrap();
+    assert_eq!(
+        host.provider_for(&host.workspace_of(&ws_name).unwrap()).id,
+        "glm",
+        "前置:工作区默认已是 GLM"
+    );
+
+    let mut mux = host.mux_subscribe();
+    host.prompt(&id, &[json!({ "type": "text", "text": "hi" })], "queue")
+        .await
+        .unwrap();
+    recv_until(&mut mux, |f| {
+        f.method == "session/event" && f.payload["event"]["type"] == "turn/end"
+    })
+    .await
+    .expect("turn/end 帧");
+    let closing = recv_until(&mut mux, |f| f.method == "session/stats")
+        .await
+        .expect("turn/end 触发的统计推送");
+    let live = closing.payload["stats"]["lastTurn"]["routes"].clone();
+    assert_eq!(
+        live,
+        json!(["deepseek/deepseek-v4-pro"]),
+        "直播轮桶按会话路由标注,不按工作区默认"
+    );
+    assert_eq!(
+        host.session_stats(&id).unwrap()["turnList"][0]["routes"],
+        live,
+        "冷读与直播同一标签"
+    );
+}
+
+/// 第三个 provider(悬空引用现场用)
+fn kimi_provider() -> ProviderEntry {
+    let mut p = crate::settings::builtin_provider();
+    p.id = "kimi".into();
+    p.base_url = "https://api.kimi.example/v1".into();
+    p.models = vec!["kimi-k2".into()];
+    p
+}
+
+/// 路由 provider 悬空(条目被移除):该选择无处可去——**整对**回落
+/// 工作区默认路由(此前只回落 provider 半边、model 仍取路由事件,等于把
+/// 被移除那家的模型名发给别家端点)。事件不改写:provider 日后同 id
+/// 重新入册,会话自己的选择自行恢复
 #[tokio::test]
 async fn dangling_route_provider_falls_back() {
     let host = temp_host("dangling");
@@ -3894,19 +4170,33 @@ async fn dangling_route_provider_falls_back() {
         .unwrap();
     let s1 = host.create_session(None, None, None);
     host.set_route(&s1, "glm", "glm-5.3-flashx").await.unwrap();
+    // 默认跟随把工作区默认也落在了 glm:provider 移除后两处一起失效
     host.settings
         .update(|s| s.providers.retain(|p| p.id != "glm"))
         .unwrap();
+    let route = host.resolve_route(&s1);
     assert_eq!(
-        host.session_provider(&s1).id,
+        route.provider.id,
         host.default_provider().id,
-        "悬空回落工作区默认"
+        "悬空回落工作区默认路由的 provider"
     );
     assert_eq!(
-        host.session_model(&s1),
-        "glm-5.3-flashx",
-        "模型取路由事件,准入不改写"
+        route.model,
+        host.default_model(),
+        "整对回落:模型不得残留被移除 provider 的"
     );
+    assert!(
+        host.models_for(&route.provider.id).contains(&route.model),
+        "回落后的路由在其 provider 清单内"
+    );
+
+    // 事件不改写:provider 重新入册,会话自己的选择恢复
+    host.settings
+        .update(|s| s.providers.push(glm_provider()))
+        .unwrap();
+    let route = host.resolve_route(&s1);
+    assert_eq!(route.provider.id, "glm");
+    assert_eq!(route.model, "glm-5.3-flashx");
 }
 
 /// hero 态工作区默认路由:成对校验成对写;错误面与 set_route 同源
