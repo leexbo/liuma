@@ -285,10 +285,13 @@ fn chart_view(
         })
         .on_scroll({
             let wheel_store = store.clone();
+            // 整页步进(gpui-fast 0.1.23 起 ScrollDelta::Pages)按视口高折算
+            let page_h = viewport.1;
             move |ev, _window, cx| {
                 let dy = match ev.delta {
                     ScrollDelta::Pixels(p) => p.y.as_f32(),
                     ScrollDelta::Lines(l) => l.y * 40.0,
+                    ScrollDelta::Pages(p) => p.y * page_h,
                 };
                 let ratio = (dy * 0.0015).exp();
                 // 光标锚定缩放(视口坐标 = 窗口坐标 − 环宽;画布 inset

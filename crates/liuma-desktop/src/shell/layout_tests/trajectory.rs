@@ -992,6 +992,117 @@ fn trajectory_fold_band_row_and_inspector(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// 时间线滚轮缩放的整页步进(gpui-fast 0.1.23 起 `ScrollDelta::Pages`):
+/// 一页按轨道高折算成像素当量,与等量的 Pixels 增量缩放到同一视口
+/// (上游口径 `pixel_delta_for_viewport`:竖向页按视口高折算)。目前
+/// 尚无平台后端发出 Pages,本锁守住的是折算语义本身
+#[gpui_kit::test]
+fn timeline_page_step_zooms_like_a_viewport_sized_pixel_delta(cx: &mut TestAppContext) {
+    use crate::features::trajectory::TrajectoryView;
+    use liuma_core::trajectory::TrajectoryRecord;
+
+    let (store, mut wcx, root) = menu_harness(cx, "tlpages");
+    let redraw = |cx: &mut TestAppContext, wcx: &mut gpui_kit::VisualTestContext| {
+        wcx.refresh().expect("刷新失败");
+        cx.update(|_: &mut App| {});
+        cx.run_until_parked();
+    };
+    cx.update(|app| {
+        store.update(app, |st, _| {
+            let id = st.state.current_id.clone().expect("当前会话");
+            st.trajectory.trajectory = TrajectoryView {
+                records: (1..=8)
+                    .map(|index| TrajectoryRecord {
+                        index,
+                        seq: index,
+                        kind: "message".into(),
+                        turn: Some(1),
+                        group: "Message".into(),
+                        turn_start: index == 1,
+                        text: format!("记录 {index}"),
+                        result: None,
+                        is_error: false,
+                        time_seconds: Some(1.0),
+                        started_at: Some(1000 + index as i64 * 10),
+                        request_number: None,
+                        input: None,
+                        output: None,
+                        think: None,
+                        ttft_ms: None,
+                        payload: None,
+                        output_detail: None,
+                        thinking_detail: None,
+                        system_prompt: None,
+                        tools_catalog: None,
+                        schema_detail: None,
+                        source: None,
+                        decision: None,
+                        fold: None,
+                    })
+                    .collect(),
+                requests: vec![],
+                has_older: false,
+                total: 8,
+                loading: false,
+                loading_older: false,
+            };
+            st.trajectory.trajectory_session = Some(id);
+            st.panel_open = true;
+            st.panel_tabs = vec![panel::PanelTab::Trajectory];
+            st.panel_active_tab = Some(panel::PanelTab::Trajectory);
+        });
+    });
+    // 轨道 bounds 经 canvas 在绘制期写入,晚一帧才有
+    redraw(cx, &mut wcx);
+    redraw(cx, &mut wcx);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+    let at = gpui_kit::point(
+        track.origin.x + track.size.width / 2.,
+        track.origin.y + track.size.height / 2.,
+    );
+    // 每次都从同一个非全览视口起步,只比较这一次增量带来的结果
+    let zoom_from = |wcx: &mut gpui_kit::VisualTestContext,
+                     delta: gpui_kit::ScrollDelta|
+     -> (f64, f64) {
+        cx.update(|app| store.update(app, |st, cx| st.set_timeline_viewport(Some((0.3, 0.9)), cx)));
+        wcx.simulate_event(gpui_kit::ScrollEvent {
+            position: at,
+            delta,
+            ..Default::default()
+        });
+        wcx.run_until_parked();
+        cx.update(|app| {
+            store
+                .read(app)
+                .trajectory
+                .timeline_viewport
+                .expect("滚轮缩放后应有视口")
+        })
+    };
+    let by_page = zoom_from(
+        &mut wcx,
+        gpui_kit::ScrollDelta::Pages(gpui_kit::point(0., -0.25)),
+    );
+    let by_pixels = zoom_from(
+        &mut wcx,
+        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+            px(0.),
+            px(-0.25 * f32::from(track.size.height)),
+        )),
+    );
+    // 起始跨度 0.6:折算成 0(例如轨道高取到 0)时视口只会被原地重写,
+    // 端点带浮点噪声,不能拿端点字面量判「变没变」
+    assert!(
+        ((by_page.1 - by_page.0) - 0.6).abs() > 1e-6,
+        "整页步进应改变视口跨度:{by_page:?}"
+    );
+    assert!(
+        (by_page.0 - by_pixels.0).abs() < 1e-9 && (by_page.1 - by_pixels.1).abs() < 1e-9,
+        "一页应按轨道高折算:Pages {by_page:?} vs 等量 Pixels {by_pixels:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// 轨迹增量帧应用(trajectory/delta → apply_trajectory_delta):
 /// records 按 index upsert(追加保序/同序覆盖)、requests 按 number
 /// upsert、total/has_older 演进、版本推进驱动跟随;他帧会话失配丢弃。

@@ -229,12 +229,17 @@ pub(crate) fn render(
             }
         })
         // 滚轮:行增量为历史方向(alt-screen 时 Term 自理);Pixels 态
-        // 按单元格高折算
+        // 按单元格高折算;Pages(gpui-fast 0.1.23 起的整页步进)一页 =
+        // 可见行数
         .on_scroll({
             let s = store.clone();
             move |ev: &ScrollEvent, _window: &mut Window, cx: &mut App| {
                 let lines = match ev.delta {
                     ScrollDelta::Lines(p) => (p.y * 3.).round() as i32,
+                    ScrollDelta::Pages(p) => {
+                        let rows = s.read(cx).terminal.rows;
+                        (p.y * rows as f32).round() as i32
+                    }
                     ScrollDelta::Pixels(p) => {
                         let cell_h = s.read(cx).terminal.cell.map_or(LINE_HEIGHT, |c| c.1);
                         (p.y.as_f32() / cell_h).round() as i32

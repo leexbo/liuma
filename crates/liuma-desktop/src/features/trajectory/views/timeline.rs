@@ -317,13 +317,19 @@ pub(super) fn timeline(
         .overflow_hidden()
         .cursor(CursorStyle::Crosshair)
         .debug_selector(|| "timeline-track".to_string())
-        // 渲染期写入 bounds(canvas 包一层 div 以取 Styled)
-        .child(div().absolute().size_full().child(gpui_kit::canvas(
-            move |b, _, _| {
-                bounds.set(Some(b));
-            },
-            |_, _, _, _| {},
-        )))
+        // 渲染期写入 bounds。canvas 自带 Styled,给足尺寸铺满轨道:包在
+        // 块容器里不给尺寸时它只拿到宽、高恒为 0(gpui-fast 实测 385×0)——
+        // 按轨道高折算的整页滚轮增量会被折成 0
+        .child(
+            gpui_kit::canvas(
+                move |b, _, _| {
+                    bounds.set(Some(b));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
         .children(fold_bands)
         .children(turn_lines)
         .children(bars)
@@ -360,6 +366,8 @@ pub(super) fn timeline(
             let dy = match ev.delta {
                 gpui_kit::ScrollDelta::Lines(l) => l.y as f64 * 40.,
                 gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                // 整页步进(gpui-fast 0.1.23 起):竖向页数按轨道高折算
+                gpui_kit::ScrollDelta::Pages(p) => p.y as f64 * f32::from(b.size.height) as f64,
             };
             let min_span = 4. / wheel_n as f64;
             wheel_store.update(cx, |st, cx| {
