@@ -337,7 +337,7 @@ pub(super) fn timeline(
         .children(load_earlier)
         .children(empty)
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
-            // 双击清选区;按下开启拖拽(锚点 = track 原始分数)
+            // 双击清选区;按下开启拖拽(track 原始分数由 store 折算成域分数存)
             if ev.click_count == 2 {
                 left_store.update(cx, |st, cx| st.set_timeline_selection(None, cx));
                 return;
@@ -356,7 +356,9 @@ pub(super) fn timeline(
             }
         })
         .on_scroll(move |ev: &ScrollEvent, _, cx| {
-            // 滚轮缩放:光标锚点,domain × exp(ΔY×0.0015),下限 4 操作
+            // 滚轮缩放:光标锚定,跨度 × exp(−ΔY×0.0015),下限 4 个操作宽。
+            // 上滚(ΔY > 0)放大,与 Mermaid 查看器同一手势同一方向(那边是
+            // 倍数 × exp(+ΔY×0.0015))
             let Some(b) = wheel_bounds.get() else { return };
             let w = f32::from(b.size.width).max(1.) as f64;
             let local = f32::from(ev.position.x - b.origin.x) as f64 / w;
@@ -369,19 +371,25 @@ pub(super) fn timeline(
                 // 整页步进(gpui-fast 0.1.23 起):竖向页数按轨道高折算
                 gpui_kit::ScrollDelta::Pages(p) => p.y as f64 * f32::from(b.size.height) as f64,
             };
-            let min_span = 4. / wheel_n as f64;
+            // 条数 ≤ 4 时「4 个操作宽」不小于全览:下限封顶在 1,否则
+            // clamp 以下限大于上限触发 panic
+            let min_span = (4. / wheel_n as f64).min(1.);
             wheel_store.update(cx, |st, cx| {
                 let (a0, b0) = st.trajectory.timeline_viewport.unwrap_or((0., 1.));
                 let span = b0 - a0;
-                if span >= 1. && dy < 0. {
-                    return; // 已全览继续放大:无操作
+                let new_span = (span * (-dy * 0.0015).exp()).clamp(min_span, 1.);
+                if new_span == span {
+                    // 跨度不变:已全览再缩小 / 已到下限再放大 / ΔY 为 0
+                    return;
                 }
-                let ratio = (dy * 0.0015).exp();
-                let new_span = (span * ratio).clamp(min_span, 1.);
-                let anchor = a0 + local * span;
+                if new_span >= 1. {
+                    // 缩回全览:视口归位为 None
+                    st.set_timeline_viewport(None, cx);
+                    return;
+                }
+                let anchor = st.track_to_domain(local);
                 let na = (anchor - local * new_span).clamp(0., 1. - new_span);
-                let nb = na + new_span;
-                st.set_timeline_viewport(Some((na, nb)), cx);
+                st.set_timeline_viewport(Some((na, na + new_span)), cx);
             });
         });
 

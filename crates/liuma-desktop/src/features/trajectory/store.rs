@@ -143,7 +143,7 @@ pub(crate) struct TrajectoryStore {
     pub timeline_viewport: Option<(f64, f64)>,
     /// 时间线拖拽中(锚点域分数;Some 时渲染期注册窗口级 move/up)
     pub timeline_drag: Option<f64>,
-    /// 拖拽草稿选区(未提交;渲染层叠加显示)
+    /// 拖拽草稿选区(域分数;未提交,渲染层叠加显示并即时过滤台账)
     pub timeline_draft: Option<(f64, f64)>,
 }
 
@@ -659,10 +659,12 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Duration 切换(时间线耗时投影;模式切换清时间线选区)
+    /// Duration 切换(时间线耗时投影)。两种模式给同一组域分数以不同的
+    /// 定义(等宽序列 / 按耗时),选区与缩放视口都指不定同一批记录:一并清
     pub fn toggle_trajectory_duration(&mut self, cx: &mut Context<Self>) {
         self.trajectory.trajectory_duration = !self.trajectory.trajectory_duration;
         self.trajectory.timeline_selection = None;
+        self.trajectory.timeline_viewport = None;
         cx.notify();
     }
 
@@ -712,17 +714,26 @@ impl AppStore {
         cx.notify();
     }
 
-    /// 时间线拖拽开始(锚点域分数;draft 清空,move 时填充)
-    pub fn begin_timeline_drag(&mut self, anchor_frac: f64, cx: &mut Context<Self>) {
-        self.trajectory.timeline_drag = Some(anchor_frac);
+    /// track 原始分数 → 域分数。全览时二者相同;缩放态下视口只占域的一段。
+    /// 选区、拖拽草稿与缩放锚点一律存域分数,鼠标位置进入这些状态前都经此处
+    pub fn track_to_domain(&self, track_frac: f64) -> f64 {
+        let (v0, v1) = self.trajectory.timeline_viewport.unwrap_or((0., 1.));
+        v0 + track_frac * (v1 - v0)
+    }
+
+    /// 时间线拖拽开始(参数取 track 原始分数;锚点存域分数,draft 清空,
+    /// move 时填充)
+    pub fn begin_timeline_drag(&mut self, track_frac: f64, cx: &mut Context<Self>) {
+        self.trajectory.timeline_drag = Some(self.track_to_domain(track_frac));
         self.trajectory.timeline_draft = None;
         cx.notify();
     }
 
-    /// 时间线拖拽移动(更新草稿选区)
-    pub fn move_timeline_drag(&mut self, cur_frac: f64, cx: &mut Context<Self>) {
+    /// 时间线拖拽移动(参数取 track 原始分数;更新草稿选区,存域分数)
+    pub fn move_timeline_drag(&mut self, track_frac: f64, cx: &mut Context<Self>) {
         if let Some(anchor) = self.trajectory.timeline_drag {
-            self.trajectory.timeline_draft = Some((anchor.min(cur_frac), anchor.max(cur_frac)));
+            let cur = self.track_to_domain(track_frac);
+            self.trajectory.timeline_draft = Some((anchor.min(cur), anchor.max(cur)));
             cx.notify();
         }
     }

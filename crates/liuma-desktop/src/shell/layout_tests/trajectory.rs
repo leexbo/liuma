@@ -1103,6 +1103,417 @@ fn timeline_page_step_zooms_like_a_viewport_sized_pixel_delta(cx: &mut TestAppCo
     let _ = std::fs::remove_dir_all(root);
 }
 
+// ── 时间线缩放锁的共用件(只服务本主题)────────────────────────────
+
+/// 刷一帧:refresh + 推进 effects(gpui-fast 换帧在 update 边界落地)
+fn pump(cx: &mut TestAppContext, wcx: &mut gpui_kit::VisualTestContext) {
+    wcx.refresh().expect("刷新失败");
+    cx.update(|_: &mut App| {});
+    cx.run_until_parked();
+}
+
+/// n 条带计时的消息记录 + 打开轨迹面板。sequence 模式下 index = i 的
+/// 记录占域 [(i−1)/n, i/n]。轨道 bounds 经 canvas 在绘制期写入,晚一帧
+/// 才有,故出厂前已刷过两帧
+fn timeline_with_records(
+    cx: &mut TestAppContext,
+    tag: &str,
+    n: u64,
+) -> (
+    Entity<AppStore>,
+    gpui_kit::VisualTestContext,
+    std::path::PathBuf,
+) {
+    use crate::features::trajectory::TrajectoryView;
+    use liuma_core::trajectory::TrajectoryRecord;
+
+    let (store, mut wcx, root) = menu_harness(cx, tag);
+    cx.update(|app| {
+        store.update(app, |st, _| {
+            let id = st.state.current_id.clone().expect("当前会话");
+            st.trajectory.trajectory = TrajectoryView {
+                records: (1..=n)
+                    .map(|index| TrajectoryRecord {
+                        index,
+                        seq: index,
+                        kind: "message".into(),
+                        turn: Some(1),
+                        group: "Message".into(),
+                        turn_start: index == 1,
+                        text: format!("记录 {index}"),
+                        result: None,
+                        is_error: false,
+                        time_seconds: Some(1.0),
+                        started_at: Some(1000 + index as i64 * 10),
+                        request_number: None,
+                        input: None,
+                        output: None,
+                        think: None,
+                        ttft_ms: None,
+                        payload: None,
+                        output_detail: None,
+                        thinking_detail: None,
+                        system_prompt: None,
+                        tools_catalog: None,
+                        schema_detail: None,
+                        source: None,
+                        decision: None,
+                        fold: None,
+                    })
+                    .collect(),
+                requests: vec![],
+                has_older: false,
+                total: n,
+                loading: false,
+                loading_older: false,
+            };
+            st.trajectory.trajectory_session = Some(id);
+            st.panel_open = true;
+            st.panel_tabs = vec![panel::PanelTab::Trajectory];
+            st.panel_active_tab = Some(panel::PanelTab::Trajectory);
+        });
+    });
+    pump(cx, &mut wcx);
+    pump(cx, &mut wcx);
+    (store, wcx, root)
+}
+
+/// 轨道竖向中线上的 track 分数处(0 = 左缘,1 = 右缘)
+fn on_track(track: Bounds<Pixels>, frac: f32) -> gpui_kit::Point<Pixels> {
+    gpui_kit::point(
+        track.origin.x + track.size.width * frac,
+        track.origin.y + track.size.height / 2.,
+    )
+}
+
+/// 在 at 处发一档滚轮:竖向像素增量 dy,> 0 = 上滚(平台口径:正 = 朝前文)
+fn wheel(wcx: &mut gpui_kit::VisualTestContext, at: gpui_kit::Point<Pixels>, dy: f32) {
+    wcx.simulate_event(gpui_kit::ScrollEvent {
+        position: at,
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(dy))),
+        ..Default::default()
+    });
+    wcx.run_until_parked();
+}
+
+fn timeline_viewport(cx: &mut TestAppContext, store: &Entity<AppStore>) -> Option<(f64, f64)> {
+    cx.update(|app| store.read(app).trajectory.timeline_viewport)
+}
+
+/// 视口跨度;None(全览)= 1
+fn span(vp: Option<(f64, f64)>) -> f64 {
+    vp.map_or(1., |(a, b)| b - a)
+}
+
+fn close(actual: f64, expected: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-9,
+        "{what}:{actual} vs {expected}"
+    );
+}
+
+/// 时间线滚轮缩放(工具条文案承诺「滚轮缩放」)。视口只有滚轮这一条写入
+/// 路径,而全览态下原先只有「跨度 × exp(+ΔY×0.0015)」一个方向走得到:
+/// 下滚被一个方向写反的守卫直接返回,上滚又被上限钳回全览——缩放在
+/// 生产路径上从未生效。口径:上滚(ΔY > 0)放大且光标下的域分数缩放
+/// 前后不动;下滚缩小;缩回全览时视口归位为 None;全览态再缩小无操作
+#[gpui_kit::test]
+fn timeline_wheel_zooms_in_from_the_full_view_under_the_cursor(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = timeline_with_records(cx, "tlwheel", 40);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+
+    assert_eq!(timeline_viewport(cx, &store), None, "起始应为全览");
+    // 全览态下滚(缩小):无操作
+    wheel(&mut wcx, on_track(track, 0.75), -40.);
+    assert_eq!(
+        timeline_viewport(cx, &store),
+        None,
+        "全览态下滚不应改动视口"
+    );
+
+    // 轨道 3/4 处上滚一档:跨度收窄,光标下的域分数(0.75)不动
+    wheel(&mut wcx, on_track(track, 0.75), 40.);
+    let zoomed = timeline_viewport(cx, &store).expect("全览态上滚应放大出视口");
+    assert!(span(Some(zoomed)) < 1. - 1e-9, "上滚应放大:{zoomed:?}");
+    close(zoomed.0 + 0.75 * span(Some(zoomed)), 0.75, "光标锚点应保持");
+
+    // 原地下滚同一档:缩回全览(往返的浮点末位不计)
+    wheel(&mut wcx, on_track(track, 0.75), -40.);
+    close(span(timeline_viewport(cx, &store)), 1., "下滚应缩小回全览");
+
+    // 再放大一档后大幅下滚:越过全览 → 视口归位为 None(None = 全览)
+    wheel(&mut wcx, on_track(track, 0.75), 40.);
+    assert!(span(timeline_viewport(cx, &store)) < 1., "应先放大");
+    wheel(&mut wcx, on_track(track, 0.75), -200.);
+    assert_eq!(timeline_viewport(cx, &store), None, "缩回全览应归位为 None");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 缩放下限 = 4 个操作宽(4 / 条数),且在域内钳制:左缘连续上滚,域左端
+/// 钉在 0、跨度收到下限即停,再滚不改动;随后在轨道中线处下滚一档,
+/// 越过域左端时钳回 0
+#[gpui_kit::test]
+fn timeline_wheel_zoom_stops_at_four_operations(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = timeline_with_records(cx, "tlmin", 40);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+
+    for _ in 0..12 {
+        wheel(&mut wcx, on_track(track, 0.), 200.);
+    }
+    let bottom = timeline_viewport(cx, &store).expect("左缘上滚应有视口");
+    assert_eq!(bottom.0, 0., "左缘上滚应把域左端钉在 0:{bottom:?}");
+    close(bottom.1, 0.1, "40 条时下限 = 4 个操作宽 = 0.1");
+
+    // 已到下限再上滚:视口不动
+    wheel(&mut wcx, on_track(track, 0.), 200.);
+    assert_eq!(
+        timeline_viewport(cx, &store),
+        Some(bottom),
+        "到下限再上滚不应改动视口"
+    );
+
+    // 中线下滚一档:跨度 × exp(ΔY×0.0015);左端越过域起点,钳回 0
+    wheel(&mut wcx, on_track(track, 0.5), -200.);
+    let wider = timeline_viewport(cx, &store).expect("缩小后仍应有视口");
+    assert_eq!(wider.0, 0., "越过域左端应钳在 0:{wider:?}");
+    close(wider.1, 0.1 * (200_f64 * 0.0015).exp(), "下滚一档的跨度");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 条数 ≤ 4 时「4 个操作宽」≥ 全览,滚轮无从缩放,两个方向都该是无
+/// 操作。回归锁:原先 `clamp(min_span, 1.)` 在 min > max 时 panic——
+/// 短会话(1..=3 条带计时记录)的时间线上滚一下就崩
+#[gpui_kit::test]
+fn timeline_wheel_spares_a_track_with_fewer_than_four_spans(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = timeline_with_records(cx, "tlfew", 3);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+
+    wheel(&mut wcx, on_track(track, 0.5), 40.);
+    assert_eq!(timeline_viewport(cx, &store), None, "≤ 4 条时上滚应无操作");
+    wheel(&mut wcx, on_track(track, 0.5), -40.);
+    assert_eq!(timeline_viewport(cx, &store), None, "≤ 4 条时下滚应无操作");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 滚轮方向的一致性:同一个手势(上滚)在本仓两张可缩放面上都放大。
+/// 时间线存跨度(上滚 = 收窄),Mermaid 查看器存倍数(上滚 = 增大),步长
+/// 同为 exp(ΔY×0.0015)——原先时间线是跨度 × exp(+ΔY×0.0015),同一
+/// 手势在两张面上方向相反
+#[gpui_kit::test]
+fn wheel_up_zooms_in_on_both_the_timeline_and_the_mermaid_viewer(cx: &mut TestAppContext) {
+    let _slot_guard = crate::kits::mermaid::VIEWER_SLOT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let (store, mut wcx, root) = timeline_with_records(cx, "tl-parity", 40);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+    wheel(&mut wcx, on_track(track, 0.5), 40.);
+    let timeline_step = span(timeline_viewport(cx, &store));
+    assert!(timeline_step < 1., "时间线上滚应放大:{timeline_step}");
+
+    // 查看器盖在整窗之上(画布滚轮回调 stop_propagation):画布中点上滚同一档
+    let source: std::sync::Arc<str> =
+        "flowchart LR\n    N0[0] --> N1[1] --> N2[2] --> N3[3] --> N4[4] --> N5[5] --> N6[6] --> N7[7]\n"
+            .into();
+    cx.update(|app| {
+        store.update(app, |s, cx| s.open_mermaid_viewer(source, None, cx));
+    });
+    pump(cx, &mut wcx);
+    let canvas = wcx.debug_bounds("mv-canvas").expect("查看器画布应渲染");
+    // 倍数基线落定:开图是哨兵 0.0(首帧 fit 回写前),步长 1.0 把它归到 1
+    cx.update(|app| {
+        store.update(app, |s, cx| s.set_mermaid_zoom(1.0, None, cx));
+    });
+    let zoom = |cx: &mut TestAppContext| {
+        cx.update(|app| {
+            store
+                .read(app)
+                .chat
+                .mermaid_viewer
+                .as_ref()
+                .map_or(0., |v| v.zoom as f64)
+        })
+    };
+    let before = zoom(cx);
+    assert!(
+        before > 0. && before < 7.,
+        "基线倍数应落在上下限之内:{before}"
+    );
+    wheel(&mut wcx, on_track(canvas, 0.5), 40.);
+    let after = zoom(cx);
+    assert!(after > before, "查看器上滚应放大:{before} -> {after}");
+    // 查看器按 f32、时间线按 f64 运算,末位有出入(实测 2e-8)
+    let parity = after / before * timeline_step;
+    assert!(
+        (parity - 1.).abs() < 1e-5,
+        "同一手势在两面上的相对步长应一致:{parity}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 缩放态下的拖选:鼠标事件拿到的都是 track 原始分数,而选区与草稿按域
+/// 分数存、按域分数渲染和过滤——视口只占域的一段时二者不同。按下/
+/// 移动/抬起三处都须按当前视口换算;此前缩放不可达,按下与移动两处
+/// 的换算一直缺失。顺带锁住缩放态的渲染映射(域 → track)与单击选记录
+#[gpui_kit::test]
+fn timeline_drag_selection_follows_the_zoomed_viewport(cx: &mut TestAppContext) {
+    use crate::features::trajectory::InspectTarget;
+
+    let (store, mut wcx, root) = timeline_with_records(cx, "tl-drag", 8);
+    // 视口缩到域的 0.4..0.6:第 4 条 [0.375, 0.5]、第 5 条 [0.5, 0.625]
+    // 各露一半,正好铺满轨道;两侧的条在视野外
+    cx.update(|app| {
+        store.update(app, |st, cx| st.set_timeline_viewport(Some((0.4, 0.6)), cx));
+    });
+    pump(cx, &mut wcx);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+    let near_px = |a: Pixels, b: Pixels, what: &str| {
+        assert!(
+            (f32::from(a) - f32::from(b)).abs() <= 1.,
+            "{what}:{} vs {}",
+            f32::from(a),
+            f32::from(b)
+        );
+    };
+    let (left, mid, right) = (
+        track.origin.x,
+        on_track(track, 0.5).x,
+        track.origin.x + track.size.width,
+    );
+    let s4 = wcx.debug_bounds("tl-span-4").expect("第 4 条应在视野内");
+    let s5 = wcx.debug_bounds("tl-span-5").expect("第 5 条应在视野内");
+    near_px(s4.origin.x, left, "第 4 条左缘应被视口裁到轨道左缘");
+    near_px(s4.right(), mid, "第 4 条右缘应在轨道中线");
+    near_px(s5.origin.x, mid, "第 5 条左缘应在轨道中线");
+    near_px(s5.right(), right, "第 5 条右缘应被视口裁到轨道右缘");
+    assert!(
+        wcx.debug_bounds("tl-span-3").is_none() && wcx.debug_bounds("tl-span-6").is_none(),
+        "视野外的条不应渲染"
+    );
+
+    // 位置是 f32 像素,换算回域分数带 1e-7 量级的舍入
+    let near = |actual: f64, expected: f64, what: &str| {
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "{what}:{actual} vs {expected}"
+        );
+    };
+    // 真机顺序:按下 →(窗口级 move/up 监听在拖拽态的下一帧才注册)→ 拖 → 抬起。
+    // track 的 25% → 75% = 域的 0.45 → 0.55
+    let mods = gpui_kit::Modifiers::default();
+    let (down, up) = (on_track(track, 0.25), on_track(track, 0.75));
+    wcx.simulate_mouse_down(down, MouseButton::Left, mods);
+    cx.run_until_parked();
+    pump(cx, &mut wcx);
+    wcx.simulate_mouse_move(up, MouseButton::Left, mods);
+    cx.run_until_parked();
+    let (drag, draft) = cx.update(|app| {
+        let t = &store.read(app).trajectory;
+        (t.timeline_drag, t.timeline_draft)
+    });
+    near(
+        drag.expect("按下应开启拖拽"),
+        0.45,
+        "拖拽锚点应换算成域分数",
+    );
+    let draft = draft.expect("拖动应产生草稿");
+    near(draft.0, 0.45, "草稿左端应换算成域分数");
+    near(draft.1, 0.55, "草稿右端应换算成域分数");
+    // 草稿即时过滤台账:只有第 4、5 条与域 (0.45, 0.55) 相交
+    pump(cx, &mut wcx);
+    assert!(
+        wcx.debug_bounds("trajectory-row-4").is_some()
+            && wcx.debug_bounds("trajectory-row-5").is_some(),
+        "草稿区间内的行应可见"
+    );
+    assert!(
+        wcx.debug_bounds("trajectory-row-3").is_none()
+            && wcx.debug_bounds("trajectory-row-6").is_none(),
+        "草稿区间外的行应被过滤"
+    );
+
+    wcx.simulate_mouse_up(up, MouseButton::Left, mods);
+    cx.run_until_parked();
+    let (selection, drag) = cx.update(|app| {
+        let t = &store.read(app).trajectory;
+        (t.timeline_selection, t.timeline_drag)
+    });
+    assert!(drag.is_none(), "松手应结束拖拽");
+    let selection = selection.expect("松手应提交选区");
+    near(selection.0, 0.45, "选区左端应是域分数");
+    near(selection.1, 0.55, "选区右端应是域分数");
+
+    // 同一视口下单击 track 75%(域 0.55,落在第 5 条上):选中该记录。条形由
+    // 自己的 on_click 选,窗口级抬起监听不再选第二次——两处都选会把这个
+    // 开关切回去(原先按下与抬起之间过一帧的点击,检查器打不开)
+    wcx.simulate_mouse_down(up, MouseButton::Left, mods);
+    cx.run_until_parked();
+    pump(cx, &mut wcx);
+    wcx.simulate_mouse_up(up, MouseButton::Left, mods);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|app| store.read(app).trajectory.inspector),
+        Some(InspectTarget::Record(5)),
+        "缩放态下单击应选中光标下的记录"
+    );
+
+    // 抖动 1px 的点击仍按点击算(位移按 track 像素计):不提交细条选区,只选
+    // 中记录。抬起时若不把光标折算回域分数,这次点击会被当成拖拽
+    cx.update(|app| {
+        store.update(app, |st, cx| {
+            st.set_timeline_selection(None, cx);
+            st.close_inspector(cx);
+        });
+    });
+    let jit = on_track(track, 0.6);
+    let jit1 = gpui_kit::point(jit.x + px(1.), jit.y);
+    wcx.simulate_mouse_down(jit, MouseButton::Left, mods);
+    cx.run_until_parked();
+    pump(cx, &mut wcx);
+    wcx.simulate_mouse_move(jit1, MouseButton::Left, mods);
+    cx.run_until_parked();
+    wcx.simulate_mouse_up(jit1, MouseButton::Left, mods);
+    cx.run_until_parked();
+    let (selection, inspector) = cx.update(|app| {
+        let t = &store.read(app).trajectory;
+        (t.timeline_selection, t.inspector)
+    });
+    assert!(
+        selection.is_none(),
+        "抖动 1px 的点击不应提交选区:{selection:?}"
+    );
+    assert_eq!(
+        inspector,
+        Some(InspectTarget::Record(5)),
+        "抖动 1px 的点击仍应选中记录"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 「切耗时」换的是域的定义(等宽序列 → 按耗时),同一组域分数在两种
+/// 模式下指向不同记录——选区因而在切换时清空,缩放视口同理
+#[gpui_kit::test]
+fn timeline_duration_toggle_resets_the_zoom(cx: &mut TestAppContext) {
+    let (store, mut wcx, root) = timeline_with_records(cx, "tl-mode", 40);
+    let track = wcx.debug_bounds("timeline-track").expect("时间线缺失");
+    wheel(&mut wcx, on_track(track, 0.5), 40.);
+    assert!(span(timeline_viewport(cx, &store)) < 1., "应先放大");
+
+    click_sel(&mut wcx, "traj-toolbar-duration");
+    pump(cx, &mut wcx);
+    assert_eq!(
+        timeline_viewport(cx, &store),
+        None,
+        "切换耗时模式应回到全览"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// 轨迹增量帧应用(trajectory/delta → apply_trajectory_delta):
 /// records 按 index upsert(追加保序/同序覆盖)、requests 按 number
 /// upsert、total/has_older 演进、版本推进驱动跟随;他帧会话失配丢弃。

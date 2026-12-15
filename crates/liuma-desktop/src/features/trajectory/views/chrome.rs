@@ -106,21 +106,22 @@ pub(super) fn window_listeners(store: &Entity<AppStore>, spans: Vec<TlSpan>) -> 
                         .get()
                         .map(|b| f32::from(b.size.width))
                         .unwrap_or(0.) as f64;
-                    let cur = local_frac(&u_bounds, ev.position.x).unwrap_or(anchor);
-                    // 位移 <3px 视为点击:命中条形 → 选记录;空白 → 最小窗口选区
-                    let is_click = (cur - anchor).abs() * track_w < 3.;
+                    let cur_frac = local_frac(&u_bounds, ev.position.x);
                     u2.update(cx, |st, cx| {
+                        // 锚点与草稿是域分数;光标按同一视口折算,取不到 bounds
+                        // 时视作原地
+                        let domain = cur_frac.map_or(anchor, |f| st.track_to_domain(f));
+                        // 位移 <3px 视为点击:域分数之差按视口跨度折回 track 像素
+                        let (v0, v1) = st.trajectory.timeline_viewport.unwrap_or((0., 1.));
+                        let is_click = (domain - anchor).abs() / (v1 - v0).max(1e-6) * track_w < 3.;
                         st.clear_timeline_drag(cx);
                         if is_click {
-                            let (v0, v1) = st.trajectory.timeline_viewport.unwrap_or((0., 1.));
-                            let domain = cur * (v1 - v0) + v0;
-                            if let Some(sp) =
-                                u_spans.iter().find(|sp| domain >= sp.x0 && domain <= sp.x1)
-                            {
-                                let ix = sp.record_index;
-                                st.select_trajectory_record(ix, cx);
-                            } else {
-                                // 最小窗口 = 4 个操作宽,以点击点为中心
+                            // 命中条形由条形自己的 on_click 选记录:这里再选一次会把它
+                            // 切回去(select_trajectory_record 是开关)。空白 → 最小窗口
+                            // 选区(4 个操作宽,以点击点为中心)
+                            let on_bar =
+                                u_spans.iter().any(|sp| domain >= sp.x0 && domain <= sp.x1);
+                            if !on_bar {
                                 let n = u_spans.len().max(1) as f64;
                                 let half = 2. / n;
                                 st.set_timeline_selection(Some((domain - half, domain + half)), cx);
